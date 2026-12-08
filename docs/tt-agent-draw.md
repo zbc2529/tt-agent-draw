@@ -257,3 +257,34 @@ blqs|https://api.blqs.cc/v1||grok-4.7-c, kiro-claude-opus-5, gemini-3.8-flash-pg
 `https://gnai.rbq.my/ai/generate-image` 在 2026-12-09 返回 403：
 `{"statusCode":403,"message":"🚨 系统目前正在进行紧急维护升级，请稍后再试！"}`，
 同时 `/v1/models` 也是 503。这是中转侧状态，不是管线问题；换通道只需改 RBQ settings 的 `naiUrl/naiApiKey`。
+
+## 9. 仓库与安装
+
+仓库根就是扩展本体（`manifest.json` 在根），所以 clone 下来能直接装：
+
+```
+https://github.com/zbc2529/tt-agent-draw
+```
+
+- 桌面：TauriTavern → 扩展 → 安装扩展 → 粘贴上面的 URL。
+- 手机：同路径，用浏览器登录 GitHub 后粘 URL 即可；更新走面板里的「管理扩展 → 更新」。
+- 历史被压成单个提交（`3ea6457`），因为早期提交里带过一次 DeepSeek 的明文 Key，已被 force-push 移除；那个 Key 曾在公开仓库存在数分钟，建议去 DeepSeek 控制台重新生成一个。
+
+同步方式（本地 → 仓库）：
+
+```powershell
+cd D:\Projects\酒馆\src\tt-agent-draw
+git add -A
+git commit -m "feat: …"
+git push
+```
+
+推送认证已存进 Windows 凭据管理器（`git:https://github.com`，账号 zbc2529），本机不再需要输密码。
+
+```powershell
+# 部署到本机 TT
+robocopy "D:\Projects\酒馆\src\tt-agent-draw" `
+         "D:\Projects\酒馆\TauriTavernData\default-user\extensions\tt-agent-draw" /E /NFL /NDL /NJH /NJS
+```
+
+部署后 `cfg.llmProviders` 里的 Key 仍保留在 TT 的 `extension_settings` 中（默认值不写 Key，公开仓库不留密钥）。
