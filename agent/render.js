@@ -1,0 +1,572 @@
+// Stage 7: hand a finished segment to RBQ's NAI channel and render the result
+// into the chat message as an inline card.
+
+import { getRBQ, loadST } from './env.js';
+
+/** NAI ignores A1111-style 1.2::tag:: weights; rewrite them as brace emphasis. */
+export function normalizeEmphasis(text) {
+  let s = String(text == null ? '' : text);
+  s = s.replace(/(\d+(?:\.\d+)?)::([^:]+?)::/g, (all, weight, tag) => {
+    const w = Number(weight);
+    const body = tag.trim();
+    if (!body) return '';
+    return w >= 1.3 ? '{{' + body + '}}' : '{' + body + '}';
+  });
+  s = s.replace(/::([^:]+?)::/g, (all, tag) => {
+    const body = tag.trim();
+    return body ? '{' + body + '}' : '';
+  });
+  return s;
+}
+
+export function dedupeTags(text, limit = 80) {
+  const seen = new Set();
+  const out = [];
+  for (const piece of normalizeEmphasis(text).split(',')) {
+    const tag = piece.trim().replace(/\s+/g, ' ');
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= limit) break;
+  }
+  return out.join(', ');
+}
+
+const QUALITY_WORDS = /^(best quality|amazing quality|very aesthetic|absurdres|highres|high quality|masterpiece|latest|newest)$/i;
+const ANATOMY_RE = /(hair|bangs|ponytail|twin ?tails?|braid|eyes?|iris|skin|breasts?|nipples?|areola|thighs?|waist|hips?|stomach|abs|collar ?bone|tattoo|scar|freckles?|horns?|ears?|tail|wings?|muscle)/i;
+const ACTION_RE = /(hand|hands|finger|fingers|holding|grip|grabbing|straddling|kneeling|sitting|lying|on back|on side|all fours|cowgirl|missionary|fellatio|cunnilingus|paizuri|handjob|riding|spread|bent|arch|leaning|embracing|hugging|kissing|licking|sucking|penetrat|insertion|thrust|climaxing)/i;
+
+function stripBrace(tag) {
+  return String(tag == null ? '' : tag).replace(/^\{+/, '').replace(/\}+$/, '').trim();
+}
+
+/** 质量词永远不加权：模型常自作主张写 {best quality}，会把画面质量拉爆。 */
+function stripQualityBraces(text) {
+  return String(text == null ? '' : text)
+    .split(',')
+    .map((piece) => {
+      const tag = piece.trim();
+      const core = stripBrace(tag);
+      if (!core) return '';
+      return QUALITY_WORDS.test(core) ? core : tag;
+    })
+    .filter(Boolean)
+    .join(', ');
+}
+
+/**
+ * ② 权重自动配权：主角的外形/动作 tag 上花括号，配角与环境保持裸 tag。
+ * 只做轻加权（单层花括号），因为 NAI 对 caption 内的多重加权很敏感，过重会崩。
+ */
+export function autoWeightCaption(caption, isMain, max = 6) {
+  const base = dedupeTags(caption, 60);
+  if (!isMain) return base;
+  const budget = Math.max(0, Number(max) || 0);
+  let used = 0;
+  let anatomy = 0;
+  const out = base.split(',').map((piece) => {
+    const tag = stripBrace(piece);
+    if (!tag) return '';
+    if (used >= budget) return tag;
+    if (QUALITY_WORDS.test(tag)) return tag;
+    if (ANATOMY_RE.test(tag) && anatomy < 3) {
+      anatomy += 1;
+      used += 1;
+      return '{' + tag + '}';
+    }
+    if (ACTION_RE.test(tag)) {
+      used += 1;
+      return '{' + tag + '}';
+    }
+    return tag;
+  }).filter(Boolean);
+  return out.join(', ');
+}
+
+// NAI V5 的 centers 用 5x5 网格（A-E × 1-5，A1 左上、C3 中心）；V4 的 API 要 0-1 浮点。
+const GRID_X = { A: 0.1, B: 0.3, C: 0.5, D: 0.7, E: 0.9 };
+
+/** 解析 "C3" / {x,y} / "0.5,0.4" / "auto"；解析不出来返回 null，交给布局兜底。 */
+export function parseCenter(value) {
+  if (!value) return null;
+  if (typeof value === 'object') {
+    const x = Number(value.x);
+    const y = Number(value.y);
+    if (Number.isFinite(x) && Number.isFinite(y)) return clamp01({ x, y });
+    return null;
+  }
+  const text = String(value).trim();
+  const grid = text.toUpperCase().match(/^([A-E])\s*([1-5])$/);
+  if (grid) return { x: GRID_X[grid[1]], y: (Number(grid[2]) - 1) * 0.2 + 0.1 };
+  const parts = text.split(/[,，\s]+/).map(Number).filter(Number.isFinite);
+  if (parts.length >= 2) return clamp01({ x: parts[0], y: parts[1] });
+  return null;
+}
+
+function clamp01(pt) {
+  return { x: Math.min(0.95, Math.max(0.05, pt.x)), y: Math.min(0.95, Math.max(0.05, pt.y)) };
+}
+
+/**
+ * 多人在一张图里崩掉的头号原因不是 tag 写得不好，而是**所有 Char 挤在同一个 center**：
+ * NAI V5 的 use_coords 一旦拿到重合坐标，就会把几个角色当成一个主体糊在一起。
+ * 所以这里做确定性布局：模型给的位置只要互不重叠就信它，重叠/缺失就整组按人数重排。
+ */
+export function normalizeCenters(list) {
+  const count = list.length;
+  if (!count) return [];
+  const spread = (a, b) => Math.abs(a.x - b.x) >= 0.15 || Math.abs(a.y - b.y) >= 0.2;
+  let ok = list.every(Boolean);
+  if (ok) {
+    for (let i = 0; i < count && ok; i++) {
+      for (let j = i + 1; j < count; j++) {
+        if (!spread(list[i], list[j])) { ok = false; break; }
+      }
+    }
+  }
+  if (ok) return list;
+  const presets = {
+    1: [[0.5, 0.5]],
+    2: [[0.3, 0.5], [0.7, 0.5]],
+    3: [[0.24, 0.5], [0.5, 0.5], [0.76, 0.5]],
+    4: [[0.2, 0.45], [0.4, 0.58], [0.6, 0.45], [0.8, 0.58]],
+    5: [[0.15, 0.5], [0.35, 0.54], [0.52, 0.42], [0.68, 0.54], [0.85, 0.5]],
+    6: [[0.2, 0.32], [0.42, 0.36], [0.64, 0.32], [0.86, 0.36], [0.33, 0.72], [0.66, 0.72]],
+  };
+  const layout = presets[Math.min(6, count)] || presets[6];
+  return list.map((_, i) => {
+    const [x, y] = layout[i % layout.length];
+    return { x, y };
+  });
+}
+
+/** Convert one agent segment into the shape RBQ's buildNaiCharData expects. */
+const COUNT_RE = /^\s*(?:\d+\s*(?:girl|boy|other)s?|multiple\s+(?:girls|boys)|solo|no\s+humans)\b/i;
+
+/**
+ * 中文名在 NAI 里是纯噪声（token 化后什么都不是），还会挤掉真正的外观词；
+ * 只有 ASCII 名才留，且标成 (original)，避免被当成同人角色去套别人的原设。
+ */
+function asciiName(c) {
+  const raw = String((c && (c.name_tag || c.name)) || "").replace(/[*_`]/g, "").trim();
+  if (!raw || !/^[\x20-\x7e]+$/.test(raw)) return "";
+  const clean = raw.replace(/\s+/g, " ").slice(0, 40);
+  if (/\(/.test(clean)) return clean;
+  return clean + " (original)";
+}
+
+/**
+ * V5 要求每个 char_caption 自带人数与性别（1girl / 1boy）。
+ * 缺了它 NAI 无法把描述绑定到具体人物，多人图就串角色、多手多脚。
+ */
+export function ensureCountTag(caption, uc) {
+  const text = String(caption || "").trim();
+  if (!text || COUNT_RE.test(text)) return text;
+  const femaleHint = /1girl|\bgirl\b|breasts|pussy|vagina|nipples/i.test(text);
+  const maleHint = /1boy|\bboy\b|\bmale\b|penis|testicle|scrotum/i.test(text) || /1girl/i.test(String(uc || ""));
+  const tag = !femaleHint && maleHint ? "1boy" : "1girl";
+  return tag + ", " + text;
+}
+
+export function toRBQSegment(cfg, seg) {
+  const scene = dedupeTags(
+    stripQualityBraces([cfg.qualityPrefix, seg.scene].filter(Boolean).join(", ")),
+    cfg.maxTagBudget,
+  );
+  const source = Array.isArray(seg.characters) ? seg.characters : [];
+  const hasMain = source.some((c) => c && c.main === true);
+  const centers = normalizeCenters(source.map((c) => parseCenter(c && c.center)));
+  const characters = source.map((c, index) => {
+    const body = dedupeTags([c.base || "", c.outfit || "", c.action || ""].filter(Boolean).join(", "), cfg.maxTagBudget);
+    const raw = dedupeTags([asciiName(c), ensureCountTag(body, c.uc)].filter(Boolean).join(", "), cfg.maxTagBudget);
+    const isMain = cfg.autoWeight ? (hasMain ? c.main === true : index === 0) : false;
+    const caption = cfg.autoWeight ? autoWeightCaption(raw, isMain, cfg.autoWeightMax) : raw;
+    return {
+      name: String(c.name || c.name_tag || 'Character'),
+      _rawName: String(c.name || ''),
+      caption,
+      uc: c.uc ? dedupeTags(c.uc, 40) : cfg.charUcDefault,
+      center: centers[index] || { x: 0.5, y: 0.5 },
+      action: String(c.action || ''),
+      main: isMain,
+    };
+  }).filter((c) => c.caption);
+
+  return {
+    scene,
+    negative: dedupeTags([seg.negative, cfg.baseNegative].filter(Boolean).join(', '), 60),
+    characters: cfg.applyCharCaptions ? characters : [],
+    label: String(seg.label || ""),
+    quote: String(seg.quote || ""),
+    aspect: String(seg.aspect || "landscape"),
+  };
+}
+
+export function buildDrawPrompt(seg) {
+  return seg.scene;
+}
+
+const ASPECT_SIZE = { landscape: [1216, 832], portrait: [832, 1216], square: [1024, 1024] };
+
+function aspectSize(aspect) {
+  const key = String(aspect || "").toLowerCase().trim();
+  if (ASPECT_SIZE[key]) return ASPECT_SIZE[key];
+  const m = key.match(/^(\d{2,5})x(\d{2,5})$/);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/**
+ * 画幅无法通过 segment 传给 RBQ（实测 seg.size 被忽略，payload 只认 settings），
+ * 所以这里临时改 settings 再还原：竖构图的人像/全身像质量明显好于把横图硬裁出来。
+ * 返回 restore()，调用方必须放在 finally 里，否则一次竖图会把后面所有图都变竖。
+ */
+async function applyAspect(api, aspect) {
+  const size = aspectSize(aspect);
+  if (!size) return null;
+  let st = null;
+  try { st = api.getSettings ? api.getSettings() : null; } catch (err) { return null; }
+  if (!st) return null;
+  const preset = size[0] + "x" + size[1];
+  const prev = new Map();
+  const put = (key, value) => {
+    if (!(key in st)) return;
+    if (!prev.has(key)) prev.set(key, st[key]);
+    st[key] = value;
+  };
+  if ("naiWidth" in st) {
+    put("naiWidth", size[0]);
+    put("naiHeight", size[1]);
+    put("naiSizePreset", preset);
+  } else {
+    put("width", size[0]);
+    put("height", size[1]);
+    put("sizePreset", preset);
+  }
+  const save = () => { try { api.saveSettings?.(); api.saveSettingsNow?.(); } catch (err) { /* 内存改动已生效 */ } };
+  save();
+  return () => {
+    for (const [key, value] of prev) st[key] = value;
+    save();
+  };
+}
+
+export async function drawSegment(cfg, messageId, seg, onProgress = () => {}) {
+  const rbq = getRBQ();
+  const api = rbq && rbq.api;
+  if (!api) throw new Error("RBQ 未加载，无法调用 NAI 渠道");
+
+  const prompt = buildDrawPrompt(seg);
+  const meta = { messageId: Number.isInteger(messageId) ? messageId : undefined };
+  if (seg.negative) meta.negative_prompt = seg.negative;
+
+  const started = Date.now();
+  const restore = cfg.aspectPerPick ? await applyAspect(api, seg.aspect) : null;
+  let result;
+  try {
+    if (typeof api.generateSdtImage === "function") {
+      result = await api.generateSdtImage(seg, prompt, cfg.drawReason, meta, (p) => {
+        onProgress(typeof p === "string" ? p : "");
+      });
+    } else if (typeof api.generateImage === "function") {
+      result = await api.generateImage(prompt, cfg.drawReason, meta, (p) => onProgress(typeof p === "string" ? p : ""));
+    } else {
+      throw new Error("RBQ 没有可用的生图入口");
+    }
+  } finally {
+    if (restore) restore();
+  }
+  if (!result || !result.cacheId) throw new Error('生图未返回图片');
+  const persisted = await persistImageRecord(cfg, messageId, seg, { ...result, prompt });
+  return {
+    ...result,
+    prompt,
+    persisted: !!persisted,
+    durationMs: result.durationMs || Date.now() - started,
+  };
+}
+
+/**
+ * RBQ 只把图片字节写进 IndexedDB，消息元数据里的 rbq_images 需要我们自己补。
+ * 缺了它：刷新后卡片消失（DOM 被重建），重放按钮也扫不到记录。
+ */
+export async function persistImageRecord(cfg, messageId, seg, result) {
+  if (!Number.isInteger(messageId) || !result || !result.cacheId) return null;
+  const { ext } = await loadST();
+  const ctx = ext.getContext();
+  const message = ctx && ctx.chat ? ctx.chat[messageId] : null;
+  if (!message) return null;
+  if (!message.extra || typeof message.extra !== 'object') message.extra = {};
+
+  const prompt = String(result.prompt || (seg && seg.scene) || '');
+  let model = result.model || '';
+  let mode = result.mode || '';
+  const api = getRBQ()?.api;
+  if ((!model || !mode) && api && typeof api.getCachedImageRecord === 'function') {
+    try {
+      const cached = await api.getCachedImageRecord(result.cacheId);
+      if (cached) {
+        model = model || cached.model || '';
+        mode = mode || cached.mode || '';
+      }
+    } catch (err) {
+      console.warn('[tt-agent-draw] 读取缓存记录失败', err);
+    }
+  }
+
+  const record = {
+    cacheId: String(result.cacheId),
+    url: 'null',
+    serverUrl: 'null',
+    serverPreviewUrl: 'null',
+    serverOriginalUrl: 'null',
+    prompt,
+    sourcePrompt: prompt,
+    model: model || 'nai-diffusion-5-full',
+    mode: mode || 'nai',
+    reason: cfg.drawReason,
+    createdAt: String(Date.now()),
+  };
+
+  const list = Array.isArray(message.extra.rbq_images) ? message.extra.rbq_images : [];
+  const at = list.findIndex((r) => r && String(r.cacheId) === record.cacheId);
+  if (at >= 0) list[at] = { ...list[at], ...record };
+  else list.push(record);
+  message.extra.rbq_images = list;
+  message.extra.rbq_image = record;
+
+  try {
+    if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+    else if (typeof ctx.saveMetadata === 'function') ctx.saveMetadata();
+  } catch (err) {
+    console.warn('[tt-agent-draw] saveChat 失败', err);
+  }
+  return record;
+}
+
+/**
+ * ① 视觉复核需要真实像素：先从 RBQ 的 IndexedDB 记录里取 blob，再缩到 VLM 友好的尺寸。
+ * 缩小是必须的——原图 1216x832 走 data URL 会吃掉几万 token，且没有额外信息量。
+ */
+export async function imageToDataUrl(result, maxSide = 768, quality = 0.82) {
+  const api = getRBQ()?.api;
+  let blob = result && result.blob instanceof Blob ? result.blob : null;
+  if (!blob && api && result && result.cacheId && typeof api.getCachedImageRecord === 'function') {
+    try {
+      const rec = await api.getCachedImageRecord(result.cacheId);
+      if (rec && rec.blob instanceof Blob) blob = rec.blob;
+      else if (rec && rec.thumbnailBlob instanceof Blob) blob = rec.thumbnailBlob;
+    } catch (err) {
+      console.warn('[tt-agent-draw] 视觉复核取图失败', err);
+    }
+  }
+  if (!blob) return '';
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const g = canvas.getContext('2d');
+    if (!g) return '';
+    g.drawImage(bitmap, 0, 0, width, height);
+    if (typeof bitmap.close === 'function') bitmap.close();
+    return canvas.toDataURL('image/jpeg', quality);
+  } catch (err) {
+    console.warn('[tt-agent-draw] 视觉复核缩图失败', err);
+    return '';
+  }
+}
+
+/** Locate the DOM text container of one message (RBQ uses .mes[mesid] attributes). */
+function findTextContainer(messageId) {
+  const mes = document.querySelector('.mes[mesid="' + messageId + '"]');
+  if (!mes) return null;
+  return mes.querySelector('.mes_text') || mes;
+}
+
+/**
+ * RBQ keeps image bytes in IndexedDB (store 'images', key = cacheId) and only
+ * resolves a displayable URL lazily. getCachedImageRecord() returns a Promise
+ * whose record carries { id, blob, thumbnailBlob, prompt, mode, model }.
+ */
+async function resolveImageUrl(api, result) {
+  if (result && result.url) return result.url;
+  const cacheId = result && result.cacheId;
+  if (!api || !cacheId || typeof api.getCachedImageRecord !== 'function') return '';
+  try {
+    const rec = await api.getCachedImageRecord(cacheId);
+    if (!rec) return '';
+    if (rec.url) return rec.url;
+    if (rec.displayUrl) return rec.displayUrl;
+    if (rec.blob instanceof Blob) return URL.createObjectURL(rec.blob);
+  } catch (err) {
+    console.warn('[tt-agent-draw] 解析缓存图片失败', err);
+  }
+  return '';
+}
+
+function fillCardManually(wrapper, url) {
+  const slot = wrapper.querySelector('.st-scene-trigger-inline-result');
+  if (!slot) return false;
+  slot.replaceChildren();
+  const img = document.createElement('img');
+  img.src = url;
+  img.className = 'st-scene-trigger-inline-image tt-agent-draw-image';
+  img.title = '点击查看原图';
+  img.addEventListener('click', () => {
+    try {
+      window.open(url, '_blank');
+    } catch { /* ignore */ }
+  });
+  slot.appendChild(img);
+  return true;
+}
+
+function squashChars(text) {
+  const keep = [];
+  const map = [];
+  const raw = String(text || "");
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (/[\s\p{P}\p{S}]/u.test(ch)) continue;
+    keep.push(ch);
+    map.push(i);
+  }
+  return { text: keep.join(""), map };
+}
+
+/** 把容器里的文本节点平铺成一条带偏移的串，才能跨 <em>/<p> 边界找 quote。 */
+function flattenText(container) {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
+  const parts = [];
+  let total = 0;
+  let node = walker.nextNode();
+  while (node) {
+    const value = node.nodeValue || "";
+    parts.push({ node, start: total, value });
+    total += value.length;
+    node = walker.nextNode();
+  }
+  return { parts, full: parts.map((p) => p.value).join("") };
+}
+
+/**
+ * 按 sourceQuote 把卡片插到正文对应位置，而不是永远追加到消息末尾。
+ * 只在能唯一定位时动手：找不到或出现多次就返回 false，由调用方退回追加，绝不猜位置。
+ */
+function insertAtQuote(container, wrapper, quote) {
+  const needle = squashChars(quote).text.slice(0, 40);
+  if (needle.length < 6) return false;
+  const { parts, full } = flattenText(container);
+  if (!parts.length) return false;
+  const hay = squashChars(full);
+  const at = hay.text.indexOf(needle);
+  if (at < 0) return false;
+  if (hay.text.indexOf(needle, at + 1) >= 0) return false;
+  const endIndex = hay.map[at + needle.length - 1];
+  const part = parts.find((p) => endIndex >= p.start && endIndex < p.start + p.value.length);
+  if (!part) return false;
+  const offset = endIndex - part.start + 1;
+  let block = part.node.parentElement;
+  while (block && block.parentElement !== container) block = block.parentElement;
+  if (!block || block === container) return false;
+  try {
+    const range = document.createRange();
+    range.setStart(part.node, Math.min(offset, (part.node.nodeValue || "").length));
+    range.setEnd(block, block.childNodes.length);
+    const tail = block.cloneNode(false);
+    tail.appendChild(range.extractContents());
+    const hasPayload = tail.querySelector && (tail.querySelector("img") || tail.querySelector(".tt-agent-draw-card"));
+    if (!(tail.textContent || "").trim() && !hasPayload) {
+      block.after(wrapper);
+    } else {
+      block.after(tail);
+      container.insertBefore(wrapper, tail);
+    }
+    wrapper.classList.add("tt-agent-draw-inline-at-quote");
+    return true;
+  } catch (err) {
+    console.warn("[tt-agent-draw] 按 quote 插卡失败，退回追加", err);
+    return false;
+  }
+}
+
+/** Render the generated image into the chat message through an RBQ inline card. */
+export async function renderCard(cfg, messageId, seg, result) {
+  const rbq = getRBQ();
+  const api = rbq && rbq.api;
+  if (!api || typeof api.createPromptCard !== 'function') return null;
+  if (!Number.isInteger(messageId)) return null;
+
+  const container = findTextContainer(messageId);
+  if (!container) {
+    console.warn('[tt-agent-draw] 找不到消息 ' + messageId + ' 的文本容器，跳过内联渲染');
+    return null;
+  }
+
+  const cacheId = String((result && result.cacheId) || '');
+  const cardId = 'tt-agent-draw:' + (cacheId || (result && result.seed) || Date.now());
+  const selector = '.tt-agent-draw-card[data-tt-card-id="' + cardId.replace(/"/g, '') + '"]';
+  const existing = container.querySelector(selector);
+  if (existing) return existing;
+
+  let wrapper = null;
+  try {
+    wrapper = api.createPromptCard({
+      messageId,
+      prompt: (result && result.prompt) || (seg && seg.scene) || 'tt-agent-draw',
+      raw: '[tt-agent-draw]',
+      id: cardId + ':' + Math.random().toString(36).slice(2, 7),
+      label: 'tt-agent-draw',
+    });
+  } catch (err) {
+    console.warn('[tt-agent-draw] createPromptCard 失败', err);
+    return null;
+  }
+  if (!(wrapper instanceof HTMLElement)) return null;
+
+  wrapper.classList.add('tt-agent-draw-card');
+  wrapper.dataset.ttCardId = cardId;
+  if (cacheId) wrapper.dataset.ttCacheId = cacheId;
+  const quoted = cfg.insertAtQuote ? insertAtQuote(container, wrapper, seg && seg.quote) : false;
+  if (!quoted) container.appendChild(wrapper);
+
+  const url = await resolveImageUrl(api, result);
+  let rendered = false;
+  if (url && typeof api.renderInlineGeneratedImage === 'function') {
+    try {
+      api.renderInlineGeneratedImage(wrapper, { ...(result || {}), url });
+      rendered = !!wrapper.querySelector('img');
+    } catch (err) {
+      console.warn('[tt-agent-draw] renderInlineGeneratedImage 失败，回退手写图片', err);
+    }
+  }
+  if (!rendered && url) rendered = fillCardManually(wrapper, url);
+  if (!rendered) console.warn('[tt-agent-draw] 图片 URL 解析失败，卡片无图（cacheId=' + cacheId + '）');
+
+  const raw = wrapper.querySelector('.st-scene-trigger-inline-raw');
+  const button = wrapper.querySelector('.st-scene-trigger-generate');
+  if (raw) raw.textContent = '';
+  if (button) button.style.display = 'none';
+  return wrapper;
+}
+
+/** Re-create inline cards for a message from the image records RBQ stored on it. */
+export async function replayCards(cfg, messageId) {
+  const { ext } = await loadST();
+  const ctx = ext.getContext();
+  const message = ctx && ctx.chat ? ctx.chat[messageId] : null;
+  if (!message) return 0;
+  const records = (message.extra && message.extra.rbq_images) || [];
+  let count = 0;
+  for (const rec of records) {
+    if (!rec || rec.reason !== cfg.drawReason) continue;
+    const wrapper = await renderCard(cfg, messageId, null, rec);
+    if (wrapper) count += 1;
+  }
+  return count;
+}

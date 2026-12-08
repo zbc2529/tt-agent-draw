@@ -1,0 +1,346 @@
+// Prompt + JSON schema definitions for every agent round.
+
+export const SCHEMAS = {
+  storyboard: {
+    type: 'object',
+    properties: {
+      scenes: {
+        type: 'array',
+        description: '按叙事顺序拆分出的可绘制场景，2-5 个',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            title: { type: 'string', description: '12 字以内的中文标题' },
+            beats: { type: 'string', description: '该场景发生的具体动作序列，必须来自正文' },
+            participants: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  role: { type: 'string', description: '主角/对手/旁观等' },
+                  emotion: { type: 'string' },
+                  action: { type: 'string', description: '该角色在此刻的具体动作' },
+                  pose: { type: 'string', description: '身体姿态，站/跪/躺/坐/趴等' },
+                  facing: { type: 'string' },
+                  focus: { type: 'string', description: '画面焦点部位' },
+                },
+              },
+            },
+            environment: {
+              type: 'object',
+              properties: {
+                location: { type: 'string' },
+                time: { type: 'string' },
+                weather: { type: 'string' },
+                props: { type: 'string' },
+                backgroundTags: { type: 'string', description: '英文背景 tag 草稿' },
+              },
+            },
+            mood: { type: 'string' },
+            shot: { type: 'string', description: '特写/半身/全身/过肩/俯视/仰视/主观视角' },
+            nudity: { type: 'string', description: 'sfw/suggestive/nsfw 三选一' },
+            sourceQuote: { type: 'string', description: '正文中对应的 10-40 字原文' },
+          },
+        },
+      },
+    },
+    required: ['scenes'],
+  },
+
+  frame: {
+    type: 'object',
+    properties: {
+      picks: {
+        type: 'array',
+        description: '入选渲染的场景，按画面表现力排序',
+        items: {
+          type: 'object',
+          properties: {
+            sceneId: { type: 'string' },
+            reason: { type: 'string' },
+            aspect: { type: 'string', description: 'portrait/landscape/square' },
+            shot: { type: 'string' },
+            characterCount: { type: 'number' },
+            pov: { type: 'string' },
+            emphasis: { type: 'string', description: '必须被画面表达的 2-4 个关键元素' },
+          },
+        },
+      },
+    },
+    required: ['picks'],
+  },
+
+  assets: {
+    type: 'object',
+    properties: {
+      characters: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            nameTag: { type: 'string', description: '英文/罗马字画图身份，如 Raiden Shogun (Genshin Impact)' },
+            hair: { type: 'string' },
+            eyes: { type: 'string' },
+            body: { type: 'string' },
+            outfit: { type: 'string', description: '当前场景中的实际服装，英文 tag' },
+            accessories: { type: 'string' },
+            signatureTags: { type: 'string' },
+            inferred: { type: 'boolean', description: '外观是否为推断而非来自设定' },
+          },
+        },
+      },
+    },
+    required: ['characters'],
+  },
+
+  segment: {
+    type: 'object',
+    properties: {
+      shouldDraw: { type: 'boolean' },
+      segments: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            label: { type: 'string' },
+            scene: { type: 'string', description: '全局场景 tag（英文，逗号分隔，不含角色外观）' },
+            negative: { type: 'string', description: '场景负向 tag' },
+            characters: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  name_tag: { type: 'string' },
+                  base: { type: 'string', description: '角色外观 tag（发色/发型/瞳色/体型/标志物）' },
+                  outfit: { type: 'string', description: '该场景服装 tag' },
+                  action: { type: 'string', description: '该角色动作/体位/互动 tag' },
+                  center: { type: 'string', description: '5x5 网格坐标 A1-E5，如 C3 表示正中；同一张图内各角色必须互不重合' },
+                  uc: { type: 'string', description: '该角色的负向 tag' },
+                },
+              },
+            },
+          },
+          required: ['scene', 'characters'],
+        },
+      },
+    },
+    required: ['shouldDraw', 'segments'],
+  },
+
+  vlm: {
+    type: 'object',
+    properties: {
+      verdict: { type: 'string', description: 'approve 或 revise' },
+      score: { type: 'number', description: '0-100 与正文的吻合度' },
+      people: { type: 'number', description: '画面里实际可见的人数' },
+      observed: { type: 'string', description: '一句话描述你实际看到的画面（中文）' },
+      issues: { type: 'array', items: { type: 'string' }, description: '具体可见的偏差，必须指向画面事实' },
+      instructions: { type: 'string', description: '给 tag 合成师的具体修改指令（英文 tag 级）' },
+    },
+    required: ['verdict', 'score', 'issues'],
+  },
+
+  critic: {
+    type: 'object',
+    properties: {
+      verdict: { type: 'string', description: 'approve 或 revise' },
+      score: { type: 'number', description: '0-100 保真度评分' },
+      issues: { type: 'array', items: { type: 'string' }, description: '具体问题，必须指向可修改的 tag' },
+      instructions: { type: 'string', description: '给 tag 合成师的修改指令' },
+    },
+    required: ['verdict', 'score', 'issues'],
+  },
+};
+
+export const RULES = `你是 NAI（NovelAI Diffusion V4/V5）专业提示词工程师，服务对象是中文长篇小说/角色扮演的自动插画系统。
+硬性要求：
+1. 输出必须是单个 JSON 对象，不要 markdown 代码块、不要解释文字。
+2. prompt 词全部用英文小写 tag，逗号分隔；不得出现中文、不得出现完整的自然语言句子（极端情况可用短描述短语）。
+3. 只允许画面上真正可见的东西。心理描写、内心独白、未来发生的事、比喻句一律不进 tag。
+4. 角色相关 tag 必须进各自的 characters 条目，不要混进 scene 全局串，避免多角色串味。
+5. 权重只用花括号：{tag} 表示加强、{{tag}} 表示更强，最多两层；严禁使用 1.2::tag:: 或 ::tag:: 这类冒号权重，也不要对质量词加权。
+6. 禁止重复、禁止互相矛盾的 tag：nude 与任何衣物 tag 不得并存；nude / topless / bottomless 与 wet clothes、torn dress、skirt lift 只能二选一；同一角色在同一画面只保留一个主要性行为（例如 vaginal 与 paizuri 不得同时出现在同一角色身上）。
+7. 单张图的 tag 总量控制在 70 个以内，scene 与每个角色各自不超过 30 个。
+8. 姿势/体位 tag 必须能被 NAI 理解：优先用官方词表常见词（standing, kneeling, sitting, lying, on back, on side, all fours, straddling, cowgirl position, missionary, fellatio, cunnilingus, paizuri, handjob, hugging, kissing）。
+9. 每个角色的 caption 必须以人数+性别开头（1girl, / 1boy, / 2girls,）；这是 NAI V4/V5 把描述绑定到具体人物的锚点，缺了它多人图必然串角色、多手多脚。
+10. name_tag 只能是 ASCII（英文/罗马字）。中文名在 NAI 里是纯噪声还会挤掉外观词：非已有 IP 角色一律写 "Name (original)"，不要写中文名。
+11. 位置用 5x5 网格：列 A-E 从左到右，行 1-5 从上到下（C3 正中）。同一张图里各角色中心必须互不重合——重合会被 NAI 当成一个主体糊在一起；单人特写用 C3，双人并排用 B3/D3，三人用 B3/C3/D3。
+12. 每个角色的 caption 要能独立成图：发色/发型/瞳色/体型 + 当前服装状态 + 具体动作，缺任一项就算不合格。场景共享信息（地点/光照/道具）只写进 scene。`;
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function dump(obj) {
+  return JSON.stringify(obj, null, 1);
+}
+
+function clip(text, max) {
+  const s = String(text == null ? '' : text);
+  if (!max || s.length <= max) return s;
+  return s.slice(0, max) + '…';
+}
+
+export function buildStoryboardPrompt(ctx) {
+  const cardText = ctx.cards.map((c) => [
+    '### 角色：' + c.name,
+    c.description ? '描述：' + c.description : '',
+    c.personality ? '性格：' + c.personality : '',
+    c.scenario ? '场景设定：' + c.scenario : '',
+    c.tags ? '标签：' + c.tags : '',
+    c.book.length ? '角色书：\n' + c.book.map((b) => '- [' + b.keys + '] ' + b.content).join('\n') : '',
+  ].filter(Boolean).join('\n')).join('\n\n');
+
+  const worldText = ctx.worldInfo.entries.slice(0, 24).map((e) => '- [' + e.world + '/' + e.comment + '] ' + e.content).join('\n');
+
+  const system = `你是分镜师。任务：把【待分镜正文】这一段拆成可以直接画出来的静态画面清单。
+绝对边界（违反任意一条即作废）：
+- 只能拆【待分镜正文】里的内容。前面的"前情摘要"只用于理解人称、关系与场景延续，禁止为前情里的情节生成任何场景。
+- 场景必须按【待分镜正文】的叙事顺序排列，第一个场景不得早于正文开头。
+- 每个场景对应正文里真实发生的一刻，动作要具体到身体部位与朝向。
+- participants 只写真正出现在画面里的人，不要写"旁白""众人"之外的抽象角色。
+- 若正文包含性行为，如实在 action/pose/focus 里描述，不做净化、不省略、不用委婉语。
+- 场景数量 1-5 个：正文长就给 3-5 个，只有一瞬间就给 1 个。
+- sourceQuote 必须是从【待分镜正文】里逐字复制的一段连续原文（10-40 字），会被程序用于校验；引用前情或自行改写会导致该场景被丢弃。
+- 只输出 JSON，字段：scenes[]，每项包含 id/title/beats/participants[]/environment/mood/shot/nudity/sourceQuote。`;
+
+  const history = ctx.messages.slice(0, -1);
+  const user = [
+    history.length ? '## 前情（只作背景，不得分镜）\n' + history.map((m) => '[' + (m.isUser ? '用户' : m.name) + '] ' + clip(m.text, 700)).join('\n\n') : '',
+    cardText ? '## 角色设定\n' + cardText : '',
+    ctx.persona ? '## 用户人设\n' + ctx.persona : '',
+    worldText ? '## 世界书片段\n' + worldText : '',
+    '## 待分镜正文（唯一分镜对象）',
+    ctx.targetText,
+  ].filter(Boolean).join('\n\n');
+
+  return { system, user };
+}
+
+export function buildFramePrompt(cfg, ctx, storyboard) {
+  const maxPicks = Math.max(1, Number(cfg.maxSegments) || 3);
+  const system = `你是插画导演。给定分镜清单，选出最值得画成图的画面，并决定构图。
+规则：
+- 优先选择动作明确、人物关系清楚、视觉信息密集的一刻，而不是纯对话或空镜。
+- 若多个场景连续且共享同一批人物，可以只保留一张最有张力的。
+- aspect：横版多人互动用 landscape，单人立绘/特写用 portrait。
+- sceneId 必须严格等于分镜清单里已有的 id，不得自造、不得选清单外的场景。
+- 最多输出 ${maxPicks} 个 pick，按画面表现力从强到弱排序。
+- emphasis 写 2-4 个必须出现在画面上的元素，只能用【正文】里出现过的具体信息，供后续校验。
+- 只输出 JSON：picks[]。`;
+  const user = '## 正文\n' + ctx.targetText + '\n\n## 分镜清单\n' + dump(storyboard);
+  return { system, user };
+}
+
+export function buildAssetsPrompt(ctx, storyboard, picks) {
+  const cardText = ctx.cards.map((c) => '### ' + c.name + '\n' + c.description).join('\n');
+  const system = `你是角色外观设定解析器。为每个出场角色产出稳定的视觉锚点。
+规则：
+- 优先使用角色卡/世界书里的既有设定（发色、发型、瞳色、体型、服装、标志物）。
+- 若设定缺失，按种族/职业/性格/世界观做一个最合理的补全，并把 inferred 设为 true。
+- nameTag 用英文或罗马字，格式 'Name (Series)'；原创角色写 'Name (original)'。
+- outfit 必须写"当前场景实际穿着的状态"，包括已脱下的部分（例如 shirt lift, partially undressed, nude）。
+- 只输出 JSON：characters[]。`;
+  const user = [
+    '## 角色卡',
+    cardText || '（无角色卡）',
+    ctx.worldInfo.entries.length ? '## 世界书\n' + ctx.worldInfo.entries.slice(0, 16).map((e) => '- ' + e.comment + '：' + e.content).join('\n') : '',
+    '## 分镜\n' + dump(storyboard),
+    '## 选帧\n' + dump(picks),
+    '## 正文\n' + ctx.targetText,
+  ].filter(Boolean).join('\n\n');
+  return { system, user };
+}
+
+export function buildTagPrompt(cfg, ctx, storyboard, picks, assets, feedback) {
+  const examples = ctx.lorebook.map((e) => '### 参考模板：' + e.comment + '（' + e.source + '）\n' + e.content).join('\n\n');
+  const system = RULES + `
+
+你现在负责把这些结构化信息合成为 NAI 可以直接吃的 tag 方案。
+输出结构（严格）：
+{
+  "shouldDraw": true,
+  "segments": [
+    {
+      "label": "短标签",
+      "scene": "全局场景 tag：画幅/镜头/背景/光照/氛围/质量词之外的场景要素",
+      "negative": "场景负向 tag",
+      "characters": [
+        { "name": "角色名", "name_tag": "英文身份", "base": "外观 tag", "outfit": "服装 tag", "action": "动作/体位 tag", "center": "C3", "uc": "该角色负向 tag" }
+      ]
+    }
+  ]
+}
+补充约束：
+- scene 里不要重复角色外观；characters 里不要重复 scene 已给的背景。
+- 每个角色 caption 会独立作为 NAI V4 的 char_caption 生效，因此必须自身完整（外观+服装+动作）。
+- center 用 5x5 网格（A-E 列 × 1-5 行）：单人特写 C3；双人并排 B3 与 D3；三人 B3/C3/D3；四人 A3/B4 之类错开。**同图内两个角色的 center 绝不允许相同**，重合是多人崩坏的头号原因。
+- 每个 caption 以 "1girl," / "1boy," 开头，紧接外观与服装，最后写动作；角色 caption 里不要再写 1girl count 之外的全局人数。
+- 全裸时 caption 不写任何衣物 tag；半脱写 shirt lift / clothes pull / partially undressed；已撕裂写 torn clothes。同一角色只保留一个主要性行为。
+- 若正文明确出现性器官/体液/插入等具体行为，必须在 action 与 scene 里如实写明对应 tag。
+- 一张图只画一个时间点；不要把连续动作塞进同一张图。
+- segments 数量必须与"选帧"里的 picks 数量完全相同，顺序一一对应，每段画且只画该 pick 对应的那一幕。
+- segments 按时间先后排列；后续段落必须延续前面已经发生的衣物剥离、体液、凌乱、红肿等状态（除非正文明确写恢复原样），不要把后段的服装写回开场状态。
+- 只使用【正文】与"选帧 emphasis"里的信息；若两者冲突，以【正文】为准。`;
+
+  const user = [
+    ctx.lorebook.length ? '## 可参考的标签库模板（学习它们的 tag 组织方式与用词，不要照抄内容）\n' + examples : '',
+    '## 正文\n' + ctx.targetText,
+    '## 分镜\n' + dump(storyboard),
+    '## 选帧\n' + dump(picks),
+    '## 角色外观锚点\n' + dump(assets),
+    feedback ? '## 上一轮质检意见（必须全部修正）\n' + feedback : '',
+    '## 画幅\n' + asArray(picks?.picks).map((pk, idx) => '第 ' + (idx + 1) + ' 段（' + (pk.sceneId || '') + '）：' + (pk.aspect || 'landscape')).join('；'),
+  ].filter(Boolean).join('\n\n');
+  return { system, user };
+}
+
+/**
+ * ① 视觉复核：文字自检只能查 tag 内部矛盾，查不出"画歪了"。
+ * 这一段拿真实像素去核对人数、外观、服装状态、体位与画面崩坏。
+ */
+export function buildVlmPrompt(cfg, ctx, segment, emphasis) {
+  const system = `你是插画验收员。给你一张已生成的图，以及它本应画的意图，判断这张图能不能用。
+只看像素事实，逐项核对：
+1. 人数：图里可见几个人？多出来的路人/影子/镜像人物都算错，缺失角色也算错。
+2. 身份：每个角色的发色、发型、瞳色、体型、标志物是否与本意图一致（换人了、串味了算错）。
+3. 服装状态：本意图要求裸露、半脱、撕裂、湿身时，图里是否对应；还没脱就别画成全裸，反之亦然。
+4. 体位与互动：谁在上、谁在下、朝向、手的位置、接触部位是否与本意图一致。
+5. 画面完整性：多手多腿、肢体融合、脸部崩坏、身体扭曲、画面被裁掉主体、出现文字水印——任一存在即不可用。
+6. 构图：景别与画幅是否符合本意图（要求特写却给了全身，算偏差）。
+不要评价题材是否合适，只评价"画得对不对"。动作与裸露以解剖学中性词描述。
+只输出 JSON：{verdict, score, people, observed, issues[], instructions}。
+verdict 只能是 approve 或 revise；只要存在任何一项实质偏差就必须 revise。instructions 要写成可以直接改 tag 的英文指令。`;
+  const user = [
+    '## 本意图（正文事实来源）',
+    ctx.targetText,
+    '## 导演标注的关键元素',
+    emphasis || '（无）',
+    '## 这张图使用的 tag 方案',
+    dump(segment),
+    '## 输出',
+    '按 schema 返回 JSON。people 写你在像素里真正数到的人数。',
+  ].filter(Boolean).join('\n\n');
+  return { system, user };
+}
+
+export function buildCriticPrompt(cfg, ctx, segmentPlan, emphasis) {
+  const system = `你是生图质检员，标准只有一个：画出来的图能不能还原正文这一瞬间。
+逐项核对：
+1. 人物齐不齐：正文画面里出现的人是否都在 characters 里。
+2. 动作对不对：action/体位是否与正文一致，有没有把被动方写成主动方。
+3. 服装对不对：正文里已经脱掉/凌乱的衣物，tag 是否还写着穿着。
+4. 场景对不对：地点、时间、道具是否与正文一致。
+5. tag 卫生：是否有中文残留、重复 tag、互相矛盾 tag、无意义堆砌、超过 70 个。
+6. 角色分离：是否把某个角色的外观写进了 scene 或别人的 caption。
+只输出 JSON：{verdict, score, issues[], instructions}。
+verdict 只能是 approve 或 revise；只要存在任一实质问题就必须 revise。`;
+  const user = '## 正文（唯一事实来源）\n' + ctx.targetText
+    + '\n\n## 导演标注的关键元素（仅提示，与正文冲突时以正文为准）\n' + (emphasis || '（无）')
+    + '\n\n## 待检 tag 方案\n' + dump(segmentPlan);
+  return { system, user };
+}

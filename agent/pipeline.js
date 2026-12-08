@@ -1,0 +1,261 @@
+// The agent loop: 分镜 → 选帧 → 角色锚点 → tag 合成 → 自检回炉 → 出图
+
+import { buildSceneContext } from './context.js';
+import { callBrain, callVision } from './llm.js';
+import { SCHEMAS, buildStoryboardPrompt, buildFramePrompt, buildAssetsPrompt, buildTagPrompt, buildCriticPrompt, buildVlmPrompt } from './prompts.js';
+import { toRBQSegment, drawSegment, renderCard, imageToDataUrl } from './render.js';
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function squash(text) {
+  return String(text == null ? '' : text).replace(/[\s\u3000]+/g, '').replace(/[，。！？、；：""''「」『』（）()…—\-~～"'.,!?;:]/g, '');
+}
+
+// sourceQuote 必须能在这段正文里逐字找到；找不到说明模型把前情当成了本段，直接丢弃。
+function normalizeStoryboard(json, targetText) {
+  const haystack = squash(targetText);
+  const scenes = asArray(json?.scenes).map((s, i) => ({
+    id: String(s?.id || 'scene-' + (i + 1)),
+    title: String(s?.title || '场景 ' + (i + 1)),
+    beats: String(s?.beats || ''),
+    participants: asArray(s?.participants).map((p) => ({
+      name: String(p?.name || ''),
+      role: String(p?.role || ''),
+      emotion: String(p?.emotion || ''),
+      action: String(p?.action || ''),
+      pose: String(p?.pose || ''),
+      facing: String(p?.facing || ''),
+      focus: String(p?.focus || ''),
+    })).filter((p) => p.name),
+    environment: s?.environment && typeof s.environment === 'object' ? s.environment : {},
+    mood: String(s?.mood || ''),
+    shot: String(s?.shot || ''),
+    nudity: String(s?.nudity || ''),
+    sourceQuote: String(s?.sourceQuote || ''),
+  })).filter((s) => s.participants.length || s.beats);
+
+  const kept = scenes.filter((s) => !s.sourceQuote || haystack.includes(squash(s.sourceQuote)));
+  const dropped = scenes.length - kept.length;
+  const usable = kept.length ? kept : scenes;
+  if (!usable.length) throw new Error('分镜结果为空，模型没有产出可用场景');
+  return { scenes: usable, dropped };
+}
+
+function normalizePicks(json, scenes) {
+  const picks = asArray(json?.picks).map((p) => ({
+    sceneId: String(p?.sceneId || scenes[0].id),
+    reason: String(p?.reason || ''),
+    aspect: String(p?.aspect || 'landscape'),
+    shot: String(p?.shot || ''),
+    characterCount: Number(p?.characterCount) || 0,
+    pov: String(p?.pov || ''),
+    emphasis: String(p?.emphasis || ''),
+  })).filter((p) => scenes.some((s) => s.id === p.sceneId));
+  if (!picks.length) {
+    picks.push({ sceneId: scenes[0].id, reason: '默认取第一个场景', aspect: 'landscape', shot: scenes[0].shot, characterCount: scenes[0].participants.length, pov: '', emphasis: scenes[0].beats });
+  }
+  return { picks };
+}
+
+function normalizePlan(json) {
+  const segments = asArray(json?.segments).map((s, i) => ({
+    label: String(s?.label || 'segment-' + (i + 1)),
+    scene: String(s?.scene || ''),
+    negative: String(s?.negative || ''),
+    characters: asArray(s?.characters).map((c) => ({
+      name: String(c?.name || c?.name_tag || ''),
+      name_tag: String(c?.name_tag || ''),
+      base: String(c?.base || ''),
+      outfit: String(c?.outfit || ''),
+      action: String(c?.action || ''),
+      center: c?.center,
+      uc: String(c?.uc || ''),
+    })).filter((c) => c.name || c.base),
+  })).filter((s) => s.scene || s.characters.length);
+  if (!segments.length) throw new Error('tag 合成结果为空');
+  return { shouldDraw: json?.shouldDraw !== false, segments };
+}
+
+/**
+ * ② 权重自动配权需要知道"这一帧谁才是主角"：分镜里的 focus 字段 + 选帧的 emphasis
+ * 就是导演给的答案，交给代码判定，不让 tag 模型自己拍脑袋决定谁被加强。
+ */
+function annotateMain(plan, storyboard, picks) {
+  plan.segments.forEach((seg, index) => {
+    const pick = picks.picks[index] || picks.picks[picks.picks.length - 1] || {};
+    const scene = storyboard.scenes.find((s) => s.id === pick.sceneId);
+    const emphasis = String(pick.emphasis || '');
+    const focused = new Set();
+    for (const p of asArray(scene?.participants)) {
+      if (p.focus || /主角|主体|主动方|受方|施|被/.test(String(p.role || ''))) focused.add(p.name);
+    }
+    seg.characters.forEach((c, ci) => {
+      c.main = focused.has(c.name) || (emphasis && c.name && emphasis.includes(c.name))
+        || (ci === 0 && focused.size === 0);
+    });
+    if (!seg.characters.some((c) => c.main) && seg.characters.length) seg.characters[0].main = true;
+  });
+  return plan;
+}
+
+export async function runAgentDraw(options) {
+  const { cfg, messageId, log = () => {}, onProgress = () => {}, dryRun = false } = options;
+  const trace = { startedAt: Date.now(), rounds: [] };
+
+  onProgress('1/6 收集上下文');
+  const ctx = await buildSceneContext(cfg, messageId, (m, lvl) => log(m, lvl));
+  log('上下文：' + ctx.messages.length + ' 条消息 / ' + ctx.cards.length + ' 张角色卡 / '
+    + ctx.worldInfo.entries.length + ' 条世界书 / ' + ctx.lorebook.length + ' 条标签模板');
+
+  onProgress('2/6 分镜拆解');
+  const storyboardPrompt = buildStoryboardPrompt(ctx);
+  const storyboardRaw = await callBrain(cfg, 1, storyboardPrompt.system, storyboardPrompt.user, SCHEMAS.storyboard, log);
+  const storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText);
+  trace.rounds.push({ stage: 'storyboard', out: storyboard });
+  log('分镜：' + storyboard.scenes.map((s) => s.title).join(' / ')
+    + (storyboard.dropped ? '（丢弃 ' + storyboard.dropped + ' 个不在本段正文中的场景）' : ''));
+
+  onProgress('3/6 选帧与构图');
+  const framePrompt = buildFramePrompt(cfg, ctx, storyboard);
+  const picksRaw = await callBrain(cfg, 2, framePrompt.system, framePrompt.user, SCHEMAS.frame, log);
+  const picks = normalizePicks(picksRaw, storyboard.scenes);
+  trace.rounds.push({ stage: 'frame', out: picks });
+  log('选帧：' + picks.picks.map((p) => p.sceneId + '(' + p.aspect + ')').join(', '));
+
+  onProgress('4/6 角色外观锚点');
+  const assetsPrompt = buildAssetsPrompt(ctx, storyboard, picks);
+  const assets = await callBrain(cfg, 3, assetsPrompt.system, assetsPrompt.user, SCHEMAS.assets, log);
+  trace.rounds.push({ stage: 'assets', out: assets });
+  log('角色锚点：' + asArray(assets?.characters).map((c) => c?.name || c?.nameTag).filter(Boolean).join(' / '));
+
+  onProgress('5/6 tag 合成 + 自检');
+  let feedback = '';
+  let plan = null;
+  let critic = null;
+  const maxRounds = Math.max(0, Number(cfg.criticRounds) || 0);
+  for (let round = 0; round <= maxRounds; round++) {
+    const tagPrompt = buildTagPrompt(cfg, ctx, storyboard, picks, assets, feedback);
+    plan = normalizePlan(await callBrain(cfg, 4, tagPrompt.system, tagPrompt.user, SCHEMAS.segment, log));
+    trace.rounds.push({ stage: 'tags', round, out: plan });
+
+    if (round === maxRounds) break;
+    const emphasis = picks.picks.map((p) => p.sceneId + '：' + p.emphasis).join('\n');
+    const criticPrompt = buildCriticPrompt(cfg, ctx, plan, emphasis);
+    critic = await callBrain(cfg, 5, criticPrompt.system, criticPrompt.user, SCHEMAS.critic, log);
+    trace.rounds.push({ stage: 'critic', round, out: critic });
+    const verdict = String(critic?.verdict || '').toLowerCase();
+    log('质检第 ' + (round + 1) + ' 轮：' + verdict + ' / ' + (critic?.score ?? '?') + ' 分'
+      + (asArray(critic?.issues).length ? ' — ' + asArray(critic.issues).slice(0, 3).join('；') : ''));
+    if (verdict === 'approve') break;
+    feedback = ['评分：' + (critic?.score ?? '?'), '问题：' + asArray(critic?.issues).join('；'), '修改指令：' + String(critic?.instructions || '')].join('\n');
+  }
+
+  annotateMain(plan, storyboard, picks);
+  trace.plan = plan;
+  trace.critic = critic;
+
+  if (dryRun) {
+    onProgress('dry-run：跳过出图');
+    // 只规划时把最终会发给 NAI 的 segment 一并回传：centers/caption 是多人崩坏的现场，
+    // 不带出来就只能靠猜。
+    const preview = plan.segments.map((s, i) => {
+      const pick = picks.picks[i] || picks.picks[picks.picks.length - 1] || null;
+      const scene = pick ? storyboard.scenes.find((x) => x.id === pick.sceneId) : null;
+      return toRBQSegment(cfg, { ...s, quote: (scene && scene.sourceQuote) || '', aspect: (pick && pick.aspect) || 'landscape' });
+    });
+    return { ok: true, dryRun: true, ctx, storyboard, picks, assets, plan, critic, preview, trace };
+  }
+
+  // 每一幕各自带 location（sourceQuote）与画幅：卡要插回正文对应位置，竖构图给单人特写。
+  const decorated = plan.segments.map((segment, index) => {
+    const pick = picks.picks[index] || picks.picks[picks.picks.length - 1] || null;
+    const scene = pick ? storyboard.scenes.find((s) => s.id === pick.sceneId) : null;
+    return {
+      ...segment,
+      quote: String((scene && scene.sourceQuote) || ""),
+      aspect: String((pick && pick.aspect) || "landscape"),
+    };
+  });
+  const targets = cfg.drawAllSegments
+    ? decorated
+    : decorated.slice(0, Math.max(1, Number(cfg.imagesPerRun) || 1));
+  const draws = [];
+  const vlmRounds = cfg.vlmReview ? Math.max(0, Number(cfg.vlmRounds) || 0) : 0;
+
+  for (let i = 0; i < targets.length; i++) {
+    const label = (i + 1) + '/' + targets.length;
+    let seg = toRBQSegment(cfg, targets[i]);
+    onProgress('6/6 出图 ' + label + '：' + seg.scene.slice(0, 40));
+    log('出图 prompt：' + seg.scene + (seg.characters.length > 1 ? ' / ' + seg.characters.map((c) => (c.main ? '*' : '') + c.name).join(', ') : ''));
+    try {
+      let result = await drawSegment(cfg, ctx.messageId, seg, (p) => {
+        if (p) onProgress('6/6 出图 ' + label + '：' + p);
+      });
+      log('出图完成 ' + Math.round((result.durationMs || 0) / 100) / 10 + 's / seed ' + result.seed);
+
+      // ① 视觉复核（开关）：拿真实像素验，不合格就把问题丢回 tag 合成再画一次。
+      let review = null;
+      for (let round = 0; round < vlmRounds; round++) {
+        let dataUrl = '';
+        try {
+          dataUrl = await imageToDataUrl(result);
+          if (!dataUrl) {
+            log('视觉复核跳过：拿不到图片字节', 'warn');
+            break;
+          }
+          onProgress('6/6 视觉复核 ' + label + '（第 ' + (round + 1) + ' 次）');
+          const vlmPrompt = buildVlmPrompt(cfg, ctx, targets[i], picks.picks[i]?.emphasis || '');
+          review = await callVision(cfg, vlmPrompt.system, vlmPrompt.user, dataUrl, SCHEMAS.vlm, log);
+          const issues = asArray(review?.issues);
+          log('视觉复核：' + String(review?.verdict || '?') + ' / ' + (review?.score ?? '?') + ' 分 / 可见 '
+            + (review?.people ?? '?') + ' 人' + (issues.length ? ' — ' + issues.slice(0, 3).join('；') : ''));
+          if (String(review?.verdict || '').toLowerCase() === 'approve') break;
+          if (!issues.length) break;
+
+          const fb = [
+            '评分：' + (review?.score ?? '?'),
+            '画出来的样子：' + String(review?.observed || '（未描述）'),
+            '可见问题：' + issues.join('；'),
+            '修改指令：' + String(review?.instructions || ''),
+          ].join('\n');
+          const rePrompt = buildTagPrompt(cfg, ctx, storyboard, picks, assets, fb);
+          const replanned = normalizePlan(await callBrain(cfg, 4, rePrompt.system, rePrompt.user, SCHEMAS.segment, log));
+          const next = replanned.segments[i] || replanned.segments[0];
+          if (!next) break;
+          // 回炉重写常常只返新的 scene/negative，把 characters 丢掉；角色锚点是上一轮
+          // 花了几万 token 才定下来的（发型/胸围/衣饰），丢了就等于重画一张陌生人。
+          if (!asArray(next.characters).length) next.characters = targets[i].characters;
+          if (!String(next.negative || '').trim()) next.negative = targets[i].negative;
+          if (!String(next.quote || '').trim()) next.quote = targets[i].quote;
+          if (!String(next.aspect || '').trim()) next.aspect = targets[i].aspect;
+          next.main = true;
+          annotateMain({ segments: [next] }, storyboard, { picks: [picks.picks[i] || picks.picks[0] || {}] });
+          targets[i] = next;
+          seg = toRBQSegment(cfg, next);
+          onProgress('6/6 视觉复核回炉出图 ' + label + '：' + seg.scene.slice(0, 40));
+          log('视觉复核回炉，重画 prompt：' + seg.scene);
+          result = await drawSegment(cfg, ctx.messageId, seg, (p) => {
+            if (p) onProgress('6/6 回炉出图 ' + label + '：' + p);
+          });
+          log('回炉出图完成 ' + Math.round((result.durationMs || 0) / 100) / 10 + 's / seed ' + result.seed);
+        } catch (err) {
+          log('视觉复核失败（不阻塞出图）：' + err.message, 'warn');
+          break;
+        }
+      }
+
+      const card = await renderCard(cfg, ctx.messageId, seg, result);
+      draws.push({ ok: true, result, segment: seg, card: !!card, review });
+      log('出图完成 ' + Math.round((result.durationMs || 0) / 100) / 10 + 's / seed ' + result.seed
+        + (card ? '，已插入内联卡片' : '，内联卡片插入失败'));
+    } catch (err) {
+      draws.push({ ok: false, error: err.message, segment: seg });
+      log('出图失败：' + err.message, 'error');
+    }
+  }
+  trace.draws = draws;
+  trace.finishedAt = Date.now();
+  return { ok: draws.some((d) => d.ok), ctx, storyboard, picks, assets, plan, critic, draws, trace };
+}

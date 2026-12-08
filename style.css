@@ -1,0 +1,117 @@
+.tt-agent-draw-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--SmartThemeBorderColor, #444);
+  border-radius: 8px;
+  margin-bottom: 10px;
+  background: var(--black30a, rgba(0, 0, 0, 0.3));
+}
+
+.tt-agent-draw-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tt-agent-draw-badge {
+  font-size: 0.75em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--SmartThemeBorderColor, #555);
+  opacity: 0.8;
+}
+
+.tt-agent-draw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tt-agent-draw-status {
+  font-size: 0.85em;
+  opacity: 0.85;
+  min-height: 1.2em;
+}
+
+.tt-agent-draw-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 6px 12px;
+}
+
+/* 标签必须留够宽度：面板只有 300px 宽时，flex 会把它挤成一列一个汉字。 */
+.tt-agent-draw-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.85em;
+  min-width: 0;
+}
+
+.tt-agent-draw-field > span {
+  flex: 1 1 auto;
+  min-width: 7em;
+  line-height: 1.35;
+}
+
+.tt-agent-draw-field > input,
+.tt-agent-draw-field > select {
+  flex: 0 0 44%;
+  width: 44%;
+  min-width: 0;
+}
+
+.tt-agent-draw-field > textarea {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.tt-agent-draw-field > input[type='checkbox'] {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.tt-agent-draw-advanced summary {
+  cursor: pointer;
+  font-size: 0.85em;
+  opacity: 0.85;
+}
+
+.tt-agent-draw-hint {
+  font-size: 0.78em;
+  line-height: 1.45;
+  opacity: 0.75;
+  border-left: 2px solid var(--SmartThemeBorderColor, #555);
+  padding-left: 8px;
+}
+
+.tt-agent-draw-log {
+  max-height: 200px;
+  overflow-y: auto;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.78em;
+  line-height: 1.35;
+  border: 1px solid var(--SmartThemeBorderColor, #333);
+  border-radius: 6px;
+  padding: 6px;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.tt-agent-draw-log-warn { color: #e6b800; }
+.tt-agent-draw-log-error { color: #ff6b6b; }
+
+.tt-agent-draw-card .st-scene-trigger-inline-raw {
+  display: none;
+}
+
+.tt-agent-draw-image {
+  max-width: 100%;
+  border-radius: 8px;
+  cursor: zoom-in;
+  display: block;
+  margin: 4px auto;
+}
