@@ -325,3 +325,57 @@ RBQ 的 `characterProfiles` 按聊天存档：key = `<角色名> - <YYYY-MM-DD@H
 4. `_global`。
 
 `sanitizeBase()` 会过滤掉 `1girl/solo/Ngirls/group` 这类人数词——RBQ 把人数和构图词也塞在 baseTags 里，多人图里两个 `1girl` 会互相覆盖。
+
+---
+
+## 12. v0.3.2：插卡位置、重画、段落模式
+
+### 插卡位置（「最后一张跑错地方」的真因）
+
+旧实现用 Range 把 quote 从段落中间切开：createRange 选中 quote → extractContents() → 插 wrapper → 再把尾巴 cloneNode 接回去。插第二张时，tail 里已经含着上一张卡，被整体搬走，于是第一张跑到第二段、第三张跑到末尾。
+
+现在只在块边界插入：
+
+```js
+// 1) 逐字命中：找 quote 结尾所在的直接子块，插在它后面
+block.after(wrapper);
+// 2) 命中不了（模型给的是概括不是原文）：2-gram 相似度打分，>=0.28 才算命中
+const score = grams(block.textContent, needle);  // 交集 / needle 的 gram 数
+// 3) 都不行：末尾追加，日志写明
+```
+
+同时 persistImageRecord 多存 ttQuote / ttAspect / ttLabel / ttSeed / ttDurationMs —— 刷新后重放靠 ttQuote 还原锚点，否则所有卡都会掉到消息末尾。
+
+### 重画与重规划
+
+每张卡底部有「🔄 重画」（换种子、同 prompt，不重新过 LLM）和「🎬 重规划」（等价于对该消息再跑一次 runOnce）。attachCardActions 把 {messageId, seg} 存在模块级 cardState Map 里，重画后同步更新 dataset.ttCacheId、src、meta 行。
+
+### 两种取图逻辑（面板「取图逻辑」）
+
+| | scenes（默认，本扩展原创） | paragraphs（RBQ 原逻辑） |
+| --- | --- | --- |
+| 怎么切 | LLM 读整段 → 归纳 3–5 个分镜，可以跨段落 | JS 按行切，一行 = 一段，不做归纳 |
+| 谁决定画第几张 | LLM 选帧（picks），带 emphasis | 每段必画，无筛选 |
+| 与正文的对应 | 一个分镜可能横跨两段，卡片插在该分镜的 sourceQuote 处 | 卡片插在段末 |
+| 好处 | 长段正文不会切出一堆半句；一段里的重点能被提炼成一张 | 和 RBQ 行为一致，用户预期熟悉 |
+| 代价 | 依赖 LLM 归纳质量 | 垃圾行（<wave_plan>、- 检查黑箱）会被当段落 |
+
+isNarrativeLine() 过滤规则：长度 < 12、以 < # | ** [ { > - 开头、含尖括号、ASCII 字符占比 > 0.45 的一律丢。
+
+## 13. 为什么可以「抄」smart-draw 的代码
+
+关键发现：RBQ 的子插件不是编译产物，源码就存在 settings.json 里：
+
+```
+TauriTavernData/default-user/settings.json
+  extension_settings.st_scene_trigger._plugins[]
+    { id: rbq-smart-draw-trigger, version: 6.5.64, code: (function (RBQ, $, toastr) { … }) }  // 1,305,094 字符
+```
+
+RBQ.api.generateSdtImage 由这段代码运行时挂上去（所以 RBQ 本体的 index.js 里搜不到它）。它只依赖：
+
+- RBQ.api.* 68 个符号（出图 / 卡片 / 缓存 / 世界书 / 结构化调用）
+- RBQ.on / RBQ.off / RBQ.registerCleanup / RBQ.ui / RBQ.utils
+- 全局 jQuery 与 toastr
+
+因此融合的路线不是「重写出图」，而是把这段 IIFE vendor 进来 + 提供最小宿主 shim。

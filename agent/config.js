@@ -33,6 +33,8 @@ export const DEFAULTS = {
   criticRounds: 1, // 额外自检回炉次数；1 ≈ 两轮 tag 生成
   // 一张图对应一幕：每个 pick 各出一张，按 sourceQuote 插到正文对应位置。
   // 关掉就退回旧的「只画第一幕」，由 imagesPerRun 限制张数。
+  // 'scenes'=先归纳分镜再选帧（默认，画面连贯）；'paragraphs'=照 RBQ 原逻辑按段切、每段一张。
+  pickMode: 'scenes',
   drawAllSegments: true,
   imagesPerRun: 3,
   insertAtQuote: true, // 卡片插在 sourceQuote 落点之后，而不是一律追加到消息末尾

@@ -169,6 +169,22 @@ function numberInput(key, labelText, min, max, step = 1) {
   return field(labelText, input);
 }
 
+function selectInput(key, labelText, options) {
+  const select = document.createElement('select');
+  for (const [value, text] of options) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = text;
+    if (String(state.cfg[key]) === value) opt.selected = true;
+    select.appendChild(opt);
+  }
+  select.addEventListener('change', () => {
+    state.cfg[key] = select.value;
+    saveCfg();
+  });
+  return field(labelText, select);
+}
+
 function textInput(key, labelText, placeholder = '') {
   const input = document.createElement('input');
   input.type = 'text';
@@ -237,7 +253,20 @@ function buildPanel(st) {
   replayBtn.textContent = '重放已有图片';
   replayBtn.addEventListener('click', () => replayAll());
 
-  actions.append(runBtn, dryBtn, replayBtn, clearBtn);
+  const wipeBtn = document.createElement('button');
+  wipeBtn.className = 'menu_button';
+  wipeBtn.type = 'button';
+  wipeBtn.textContent = '清空本消息图片';
+  wipeBtn.title = '删掉最新一条消息里本扩展的卡片与记录（位置乱的旧卡用它收拾）';
+  wipeBtn.addEventListener('click', async () => {
+    const ctx = ctxOf();
+    const last = ctx && ctx.chat ? ctx.chat.length - 1 : -1;
+    if (last < 0) return;
+    wipeBtn.disabled = true;
+    try { await clearMessage(last); } finally { wipeBtn.disabled = false; }
+  });
+
+  actions.append(runBtn, dryBtn, replayBtn, wipeBtn);
 
   state.statusEl = document.createElement('div');
   state.statusEl.className = 'tt-agent-draw-status';
@@ -260,6 +289,10 @@ function buildPanel(st) {
     numberInput('contextMessages', '上下文条数', 1, 30),
     numberInput('maxSegments', '规划段数上限', 1, 5),
     numberInput('criticRounds', '质检回炉轮数', 0, 5),
+    selectInput('pickMode', '取图逻辑', [
+      ['scenes', '分镜归纳后选帧（连贯，推荐）'],
+      ['paragraphs', '按正文段落切分（同 RBQ 原逻辑）'],
+    ]),
     checkbox('drawAllSegments', '每入选一幕各出一张（多图）'),
     checkbox('insertAtQuote', '卡片插到正文对应段落'),
     checkbox('aspectPerPick', '按选帧画幅出图（临时改尺寸后还原）'),
@@ -413,7 +446,7 @@ async function bootstrap() {
   setTimeout(() => {
     replayAll().catch((err) => console.warn('[tt-agent-draw] 首屏重放失败', err));
   }, 2500);
-  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, version: '0.3.1' };
+  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.2' };
   log('初始化完成');
 }
 
@@ -430,6 +463,29 @@ async function drawFromLast(index = 0) {
   const card = await renderCard(state.cfg, messageId, seg, result);
   log('出图完成 ' + Math.round((result.durationMs || 0) / 100) / 10 + 's / seed ' + result.seed + (card ? '，已插入内联卡片' : '，内联卡片插入失败'));
   return { messageId, segment: seg, result, card };
+}
+
+/** 清掉一条消息里本扩展留下的所有卡片与记录（位置乱、试跑留下的垃圾卡都靠它收拾）。 */
+async function clearMessage(messageId) {
+  const ctx = ctxOf();
+  const msg = ctx && ctx.chat ? ctx.chat[messageId] : null;
+  if (!msg) return 0;
+  const records = (msg.extra && msg.extra.rbq_images) || [];
+  const keep = records.filter((r) => !r || r.reason !== state.cfg.drawReason);
+  const removed = records.length - keep.length;
+  if (msg.extra) {
+    msg.extra.rbq_images = keep;
+    if (msg.extra.rbq_image && msg.extra.rbq_image.reason === state.cfg.drawReason) delete msg.extra.rbq_image;
+  }
+  const mes = document.querySelector('.mes[mesid="' + messageId + '"]');
+  if (mes) mes.querySelectorAll('.tt-agent-draw-card').forEach((el) => el.remove());
+  try {
+    if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+  } catch (err) {
+    console.warn('[tt-agent-draw] 清空卡片后保存失败', err);
+  }
+  log('已清空消息 ' + messageId + ' 的 ' + removed + ' 条记录');
+  return removed;
 }
 
 /** 聊天重渲染后，把已存在的图片记录重新画回内联卡片（blob URL 会随页面失效）。 */

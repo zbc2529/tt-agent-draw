@@ -327,6 +327,12 @@ export async function persistImageRecord(cfg, messageId, seg, result) {
     mode: mode || 'nai',
     reason: cfg.drawReason,
     createdAt: String(Date.now()),
+    // 重放时 DOM 是重建的，靠这两个字段才能把卡插回原来的段落
+    ttQuote: String((seg && seg.quote) || ''),
+    ttAspect: String((seg && seg.aspect) || ''),
+    ttLabel: String((seg && seg.label) || ''),
+    ttDurationMs: Number((result && (result.durationMs || result.ttDurationMs)) || 0) || 0,
+    ttSeed: Number((result && result.seed) || 0) || 0,
   };
 
   const list = Array.isArray(message.extra.rbq_images) ? message.extra.rbq_images : [];
@@ -455,8 +461,12 @@ function flattenText(container) {
 }
 
 /**
- * 按 sourceQuote 把卡片插到正文对应位置，而不是永远追加到消息末尾。
- * 只在能唯一定位时动手：找不到或出现多次就返回 false，由调用方退回追加，绝不猜位置。
+ * 按 sourceQuote 把卡片插到正文对应位置。
+ *
+ * 早期实现用 createRange 把块从 quote 中间切开（extractContents + clone），
+ * 第二张卡插进来时，tail 会把上一张卡一起搬走 —— 用户看到的就是"最后一张跑错位置"。
+ * 现在只在**块边界**插入：定位 quote 结尾所在的块，插到该块之后，绝不动已有结构。
+ * 找不到或出现多次 → 返回 false，由调用方退回追加，绝不猜位置。
  */
 function insertAtQuote(container, wrapper, quote) {
   const needle = squashChars(quote).text.slice(0, 40);
@@ -465,34 +475,113 @@ function insertAtQuote(container, wrapper, quote) {
   if (!parts.length) return false;
   const hay = squashChars(full);
   const at = hay.text.indexOf(needle);
-  if (at < 0) return false;
-  if (hay.text.indexOf(needle, at + 1) >= 0) return false;
-  const endIndex = hay.map[at + needle.length - 1];
-  const part = parts.find((p) => endIndex >= p.start && endIndex < p.start + p.value.length);
-  if (!part) return false;
-  const offset = endIndex - part.start + 1;
-  let block = part.node.parentElement;
-  while (block && block.parentElement !== container) block = block.parentElement;
-  if (!block || block === container) return false;
-  try {
-    const range = document.createRange();
-    range.setStart(part.node, Math.min(offset, (part.node.nodeValue || "").length));
-    range.setEnd(block, block.childNodes.length);
-    const tail = block.cloneNode(false);
-    tail.appendChild(range.extractContents());
-    const hasPayload = tail.querySelector && (tail.querySelector("img") || tail.querySelector(".tt-agent-draw-card"));
-    if (!(tail.textContent || "").trim() && !hasPayload) {
-      block.after(wrapper);
-    } else {
-      block.after(tail);
-      container.insertBefore(wrapper, tail);
+  if (at >= 0 && hay.text.indexOf(needle, at + 1) < 0) {
+    const endIndex = hay.map[at + needle.length - 1];
+    const part = parts.find((p) => endIndex >= p.start && endIndex < p.start + p.value.length);
+    if (part) {
+      let block = part.node.parentElement;
+      while (block && block.parentElement !== container) block = block.parentElement;
+      if (block && block !== container) {
+        block.after(wrapper);
+        wrapper.classList.add("tt-agent-draw-inline-at-quote");
+        return true;
+      }
     }
-    wrapper.classList.add("tt-agent-draw-inline-at-quote");
-    return true;
-  } catch (err) {
-    console.warn("[tt-agent-draw] 按 quote 插卡失败，退回追加", err);
-    return false;
   }
+  return insertBySimilarity(container, wrapper, needle);
+}
+
+/**
+ * 模型给的 sourceQuote 经常是概括或带省略，逐字找不到。此时按"字面重合度"挑最像的段落，
+ * 只在明显像（>= 0.28）时才插，避免把卡片塞进错误位置。
+ */
+function insertBySimilarity(container, wrapper, needle) {
+  const blocks = [];
+  for (const child of container.children) {
+    const text = squashChars(child.textContent || "").text;
+    if (text.length >= 10 && !child.classList.contains("tt-agent-draw-card")) blocks.push({ child, text });
+  }
+  if (!blocks.length) return false;
+  const grams = new Set();
+  for (let i = 0; i + 2 <= needle.length; i++) grams.add(needle.slice(i, i + 2));
+  let best = null;
+  for (const block of blocks) {
+    let hit = 0;
+    for (const gram of grams) if (block.text.includes(gram)) hit += 1;
+    const score = hit / grams.size;
+    if (!best || score > best.score) best = { ...block, score };
+  }
+  if (!best || best.score < 0.28) return false;
+  best.child.after(wrapper);
+  wrapper.classList.add("tt-agent-draw-inline-at-quote");
+  return true;
+}
+
+// 每张卡的段数据留在这里，重画时需要（DOM dataset 存不下对象）。
+const cardState = new Map();
+
+/**
+ * 给卡片挂操作条。RBQ 自带的按钮我们一直是隐藏的（它走的是它自己的 tagger），
+ * 所以"重画"必须由我们自己提供：同一段、同一条 prompt、只换种子重出。
+ */
+function attachCardActions(cfg, messageId, seg, wrapper, result) {
+  if (wrapper.querySelector('.tt-agent-draw-actions')) return;
+  // 重放出来的卡没有段对象，用记录里的 prompt 兜底：重画只会换种子，不会丢主体。
+  if (!seg && result && result.prompt) {
+    seg = { scene: String(result.prompt), negative: '', characters: [], label: '', quote: '', aspect: 'landscape' };
+  }
+  if (!seg) return;
+  cardState.set(wrapper.dataset.ttCardId, { messageId, seg });
+  const bar = document.createElement('div');
+  bar.className = 'tt-agent-draw-actions';
+
+  const again = document.createElement('button');
+  again.type = 'button';
+  again.className = 'tt-agent-draw-btn tt-agent-draw-redraw';
+  again.textContent = '🔄 重画';
+  again.title = '同一段重新出图（换随机种子）';
+  again.addEventListener('click', async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (again.disabled) return;
+    again.disabled = true;
+    const label = again.textContent;
+    again.textContent = '⏳ 重画中';
+    try {
+      const out = await drawSegment(cfg, messageId, seg, () => {});
+      const url = await resolveImageUrl(getRBQ()?.api, out);
+      if (url) {
+        fillCardManually(wrapper, url);
+        wrapper.dataset.ttCacheId = String(out.cacheId || '');
+        cardState.set(wrapper.dataset.ttCardId, { messageId, seg, cacheId: out.cacheId });
+        const stamp = wrapper.querySelector('.tt-agent-draw-meta');
+        if (stamp) stamp.textContent = 'seed ' + (out.seed || '-') + ' · ' + Math.round(out.durationMs || 0) + 'ms';
+      }
+    } catch (err) {
+      console.warn('[tt-agent-draw] 重画失败', err);
+      window.toastr?.error?.('重画失败：' + (err && err.message ? err.message : err));
+    } finally {
+      again.disabled = false;
+      again.textContent = label;
+    }
+  });
+
+  const replan = document.createElement('button');
+  replan.type = 'button';
+  replan.className = 'tt-agent-draw-btn tt-agent-draw-replan';
+  replan.textContent = '🎬 重规划';
+  replan.title = '重新走一遍六段管线（分镜/选帧/质检会重来）';
+  replan.addEventListener('click', async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const root = window.__TT_AGENT_DRAW__;
+    if (!root || typeof root.runOnce !== 'function') return;
+    replan.disabled = true;
+    try { await root.runOnce({ messageId }); } finally { replan.disabled = false; }
+  });
+
+  bar.append(again, replan);
+  wrapper.appendChild(bar);
 }
 
 /** Render the generated image into the chat message through an RBQ inline card. */
@@ -532,7 +621,8 @@ export async function renderCard(cfg, messageId, seg, result) {
   wrapper.classList.add('tt-agent-draw-card');
   wrapper.dataset.ttCardId = cardId;
   if (cacheId) wrapper.dataset.ttCacheId = cacheId;
-  const quoted = cfg.insertAtQuote ? insertAtQuote(container, wrapper, seg && seg.quote) : false;
+  const quote = (seg && seg.quote) || (result && result.ttQuote) || '';
+  const quoted = cfg.insertAtQuote ? insertAtQuote(container, wrapper, quote) : false;
   if (!quoted) container.appendChild(wrapper);
 
   const url = await resolveImageUrl(api, result);
@@ -552,6 +642,18 @@ export async function renderCard(cfg, messageId, seg, result) {
   const button = wrapper.querySelector('.st-scene-trigger-generate');
   if (raw) raw.textContent = '';
   if (button) button.style.display = 'none';
+
+  // 卡片底部留一行元信息，重画后能就地看到新种子。
+  const hasMeta = !!(result && (result.prompt || result.durationMs || result.ttSeed));
+  if (hasMeta && !wrapper.querySelector('.tt-agent-draw-meta')) {
+    const seed = result.seed || result.ttSeed || '-';
+    const ms = Math.round(result.durationMs || result.ttDurationMs || 0);
+    const meta = document.createElement('div');
+    meta.className = 'tt-agent-draw-meta';
+    meta.textContent = 'seed ' + seed + (ms ? ' · ' + ms + 'ms' : '');
+    wrapper.appendChild(meta);
+  }
+  attachCardActions(cfg, messageId, seg, wrapper, result);
   return wrapper;
 }
 

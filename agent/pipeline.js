@@ -158,6 +158,40 @@ function annotateMain(plan, storyboard, picks) {
   return plan;
 }
 
+/**
+ * 段落模式：完全照 RBQ 智能触发的原始逻辑——正文按行/段切开，每段独立写 tag、各出一张。
+ * 与「分镜模式」的差别是它不做跨段归纳，所以画面严格跟随段落，不会把后文才发生的事画进前一张。
+ */
+const JUNK_LINE = /^(<|#|\||\*\*|\[|\{|>|-\s|\d+[.、)]\s)/;
+
+function isNarrativeLine(line) {
+  if (line.length < 12) return false;
+  if (JUNK_LINE.test(line)) return false;
+  if (/[<>]/.test(line)) return false;              // 夹带 HTML / 标签
+  const ascii = (line.match(/[A-Za-z0-9_]/g) || []).length / line.length;
+  if (ascii > 0.45) return false;                   // 英文 / 代码 / JSON 片段
+  return true;
+}
+
+function paragraphScenes(text, limit) {
+  const units = String(text || '').split(/\n+/).map((line) => line.trim()).filter(isNarrativeLine);
+  const rows = units.length ? units : [String(text || '')];
+  const max = Math.max(1, Number(limit) || 3);
+  const per = Math.ceil(rows.length / max);
+  const groups = [];
+  for (let i = 0; i < rows.length; i += per) groups.push(rows.slice(i, i + per).join('\n'));
+  return groups.slice(0, max).map((group, index) => ({
+    id: 'p' + (index + 1),
+    title: group.slice(0, 18).replace(/\s+/g, ' '),
+    beats: group.slice(0, 260),
+    participants: [],
+    environment: '',
+    mood: '',
+    shot: 'medium shot',
+    sourceQuote: group.slice(0, 40),
+  }));
+}
+
 export async function runAgentDraw(options) {
   const { cfg, messageId, log = () => {}, onProgress = () => {}, dryRun = false } = options;
   const trace = { startedAt: Date.now(), rounds: [] };
@@ -167,20 +201,31 @@ export async function runAgentDraw(options) {
   log('上下文：' + ctx.messages.length + ' 条消息 / ' + ctx.cards.length + ' 张角色卡 / '
     + ctx.worldInfo.entries.length + ' 条世界书 / ' + ctx.lorebook.length + ' 条标签模板');
 
-  onProgress('2/6 分镜拆解');
-  const storyboardPrompt = buildStoryboardPrompt(ctx);
-  const storyboardRaw = await callBrain(cfg, 1, storyboardPrompt.system, storyboardPrompt.user, SCHEMAS.storyboard, log);
-  const storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText, cfg.maxSegments, log);
-  trace.rounds.push({ stage: 'storyboard', out: storyboard });
-  log('分镜：' + storyboard.scenes.map((s) => s.title).join(' / ')
-    + (storyboard.dropped ? '（丢弃 ' + storyboard.dropped + ' 个不在本段正文中的场景）' : ''));
+  const paragraphMode = String(cfg.pickMode || 'scenes') === 'paragraphs';
+  let storyboard;
+  let picks;
+  if (paragraphMode) {
+    onProgress('2/6 段落切分（RBQ 兼容模式）');
+    storyboard = { scenes: paragraphScenes(ctx.targetText, cfg.maxSegments) };
+    picks = { picks: storyboard.scenes.map((sc) => ({ sceneId: sc.id, emphasis: '', aspect: 'landscape' })) };
+    trace.rounds.push({ stage: 'paragraphs', out: storyboard });
+    log('段落模式：正文切成 ' + storyboard.scenes.length + ' 段，每段独立出图（不做跨段归纳）');
+  } else {
+    onProgress('2/6 分镜拆解');
+    const storyboardPrompt = buildStoryboardPrompt(ctx);
+    const storyboardRaw = await callBrain(cfg, 1, storyboardPrompt.system, storyboardPrompt.user, SCHEMAS.storyboard, log);
+    storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText, cfg.maxSegments, log);
+    trace.rounds.push({ stage: 'storyboard', out: storyboard });
+    log('分镜：' + storyboard.scenes.map((sc) => sc.title).join(' / ')
+      + (storyboard.dropped ? '（丢弃 ' + storyboard.dropped + ' 个不在本段正文中的场景）' : ''));
 
-  onProgress('3/6 选帧与构图');
-  const framePrompt = buildFramePrompt(cfg, ctx, storyboard);
-  const picksRaw = await callBrain(cfg, 2, framePrompt.system, framePrompt.user, SCHEMAS.frame, log);
-  const picks = normalizePicks(picksRaw, storyboard.scenes);
-  trace.rounds.push({ stage: 'frame', out: picks });
-  log('选帧：' + picks.picks.map((p) => p.sceneId + '(' + p.aspect + ')').join(', '));
+    onProgress('3/6 选帧与构图');
+    const framePrompt = buildFramePrompt(cfg, ctx, storyboard);
+    const picksRaw = await callBrain(cfg, 2, framePrompt.system, framePrompt.user, SCHEMAS.frame, log);
+    picks = normalizePicks(picksRaw, storyboard.scenes);
+    trace.rounds.push({ stage: 'frame', out: picks });
+    log('选帧：' + picks.picks.map((p) => p.sceneId + '(' + p.aspect + ')').join(', '));
+  }
 
   onProgress('4/6 角色外观锚点');
   const assetsPrompt = buildAssetsPrompt(ctx, storyboard, picks);
@@ -236,9 +281,13 @@ export async function runAgentDraw(options) {
       aspect: String((pick && pick.aspect) || "landscape"),
     };
   });
+  // 段落模式下一段只能配一个 segment：模型多写的那几段直接丢，否则卡片会配错段落。
+  const aligned = storyboard.scenes.length && decorated.length > storyboard.scenes.length
+    ? decorated.slice(0, storyboard.scenes.length)
+    : decorated;
   const targets = cfg.drawAllSegments
-    ? decorated
-    : decorated.slice(0, Math.max(1, Number(cfg.imagesPerRun) || 1));
+    ? aligned
+    : aligned.slice(0, Math.max(1, Number(cfg.imagesPerRun) || 1));
   const draws = [];
   const vlmRounds = cfg.vlmReview ? Math.max(0, Number(cfg.vlmRounds) || 0) : 0;
 
