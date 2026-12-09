@@ -115,3 +115,176 @@
   display: block;
   margin: 4px auto;
 }
+
+/* ── 悬浮球 ─────────────────────────────────────────────── */
+.ttad-fab {
+  position: fixed;
+  top: 30vh;
+  right: 18px;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
+  background: linear-gradient(160deg, rgba(96, 120, 255, 0.95), rgba(64, 78, 200, 0.95));
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  /* 压到别的扩展的浮层之上：BaiBai/Amily 那类扩展会插 z-index 极高的 fixed 覆盖层。 */
+  z-index: 2147483000;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  touch-action: none;
+  user-select: none;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.ttad-fab:active { cursor: grabbing; transform: scale(0.96); }
+.ttad-fab:hover { box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55); }
+.ttad-fab-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: rgba(120, 255, 160, 0.9);
+  box-shadow: 0 0 6px rgba(120, 255, 160, 0.9);
+}
+.ttad-fab.ttad-fab-busy .ttad-fab-dot {
+  background: #ffcf4d;
+  box-shadow: 0 0 8px #ffcf4d;
+  animation: ttad-pulse 1s ease-in-out infinite;
+}
+@keyframes ttad-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+
+/* ── 控制台 ─────────────────────────────────────────────── */
+.ttad-console-wrap { position: fixed; inset: 0; z-index: 2147483001; display: flex; align-items: center; justify-content: center; }
+.ttad-console-wrap[hidden] { display: none; }
+.ttad-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(2px); }
+.ttad-console {
+  position: relative;
+  width: min(860px, 92vw);
+  height: min(660px, 86vh);
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  /* 主题变量在 TT 里常是半透明模糊色，直接用会让页面内容透过来读不清，所以自带实底。 */
+  background-color: rgba(20, 21, 26, 0.97);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.04), transparent 38%);
+  color: var(--SmartThemeBodyColor, #e8e8ee);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+.ttad-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.05), transparent);
+}
+.ttad-title { display: flex; align-items: baseline; gap: 8px; font-size: 1.02em; }
+.ttad-ver { font-size: 0.78em; opacity: 0.6; }
+.ttad-head-right { display: flex; align-items: center; gap: 8px; }
+.ttad-status {
+  font-size: 0.78em;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+  opacity: 0.9;
+  max-width: 40vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ttad-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.ttad-icon-btn:hover { background: rgba(255, 255, 255, 0.08); }
+
+.ttad-body { flex: 1; display: flex; min-height: 0; }
+.ttad-nav {
+  width: 168px;
+  flex: 0 0 168px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 8px;
+  border-right: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.1));
+  overflow-y: auto;
+}
+.ttad-nav-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font-size: 0.9em;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ttad-nav-btn:hover { background: rgba(255, 255, 255, 0.06); }
+.ttad-nav-btn.active {
+  background: rgba(96, 120, 255, 0.18);
+  border-color: rgba(96, 120, 255, 0.55);
+}
+.ttad-nav-icon { width: 1.1em; text-align: center; opacity: 0.85; }
+.ttad-panes { flex: 1; min-width: 0; overflow-y: auto; padding: 12px 14px 18px; }
+.ttad-pane[hidden] { display: none; }
+.ttad-stack { display: flex; flex-direction: column; gap: 10px; }
+.ttad-label { font-size: 0.82em; opacity: 0.65; letter-spacing: 0.04em; }
+.ttad-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ttad-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ttad-actions .menu_button { margin: 0; }
+.ttad-chips { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.ttad-chips .tt-agent-draw-field { flex: 0 0 auto; justify-content: flex-start; gap: 6px; }
+.ttad-chips .tt-agent-draw-field > span { flex: 0 0 auto; min-width: 0; }
+.ttad-chips .tt-agent-draw-field > input[type='checkbox'] { order: -1; }
+.ttad-statusline { font-size: 0.86em; opacity: 0.9; min-height: 1.3em; }
+.ttad-primary { border-color: rgba(96, 120, 255, 0.7) !important; }
+.ttad-abort { border-color: rgba(255, 107, 107, 0.7) !important; }
+.ttad-log { max-height: 42vh; }
+
+/* ── 窄屏：整屏抽屉 + 顶部横滑标签 ─────────────────────── */
+@media (max-width: 720px) {
+  .ttad-fab { width: 44px; height: 44px; right: 12px; }
+  .ttad-console {
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    border-radius: 0;
+    border: none;
+  }
+  .ttad-body { flex-direction: column; }
+  .ttad-nav {
+    width: auto;
+    flex: 0 0 auto;
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: none;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.1));
+    padding: 8px;
+    scrollbar-width: none;
+  }
+  .ttad-nav::-webkit-scrollbar { display: none; }
+  .ttad-nav-btn { flex: 0 0 auto; padding: 6px 12px; }
+  .ttad-panes { padding: 10px 10px 24px; }
+  .tt-agent-draw-grid { grid-template-columns: 1fr; }
+  .tt-agent-draw-field > input,
+  .tt-agent-draw-field > select { flex: 0 0 46%; width: 46%; }
+  .ttad-log { max-height: 45dvh; }
+  .ttad-status { max-width: 46vw; }
+}

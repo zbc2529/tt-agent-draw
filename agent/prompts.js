@@ -242,6 +242,7 @@ export function buildStoryboardPrompt(ctx, gaps, limit, minShots = 0) {
    - over_shoulder：过肩视角。以某人肩背为前景框住对面的人。
 6. **景别必须写清（framing 字段，四选一）**：close-up（器官/局部特写）、upper body（半身）、full body（全身）、wide（广角全景）。特写镜头不要塞进全身信息。
 7. focus 只写一个角色名：这张图观众第一眼应该看谁。
+8. **贴脸距离的动作默认 pov=first。** 口交、深喉、舔阴、舔乳、亲吻、乳交这类"她的脸就在主角身上"的动作，第一人称比第三人称亲密得多：观众就是被服务的人，画面里是**她抬眼看镜头的脸**加她正在做的事，主角只露腹股沟、阴茎根部、手或腿。第三人称拍同样的动作往往只能给到她背对的侧脸、后脑勺或头顶，眼神全丢，画面立刻变冷。只有正文明确写"从旁边看/镜子里/门缝里"时才改成 third 或 over_shoulder。
 
 三、镜头数量（硬指标，不满足就重写）
 - 至少 ${minShotsWanted} 个镜头，上限 ${maxShots} 个。任何情况下镜头数都不得少于 ${minShotsWanted}。
@@ -362,6 +363,7 @@ export function buildTagPrompt(cfg, ctx, storyboard, picks, assets, feedback) {
 - segments 按时间先后排列；后续段落必须延续前面已经发生的衣物剥离、体液、凌乱、红肿等状态（除非正文明确写恢复原样），不要把后段的服装写回开场状态。
 - 每段必须遵守分镜给的 pov / framing / focus：
   · pov=first → scene 里加 pov, first-person view，并从画面里**去掉主角自己的脸**（只允许手/腿/阴茎/腹部入画）；
+· pov=first 且动作含口交/舔阴/舔乳/乳交（fellatio / deepthroat / oral / cunnilingus / paizuri）时，**被服务的那个人的脸必须入画且看向观者**：scene 加 looking at viewer, eye contact, upper body（要贴脸就再加 face focus, close-up）；禁止写 from behind / headless / faceless / away from viewer / 后脑勺；她的动作 tag 用 fellatio / deepthroat / licking penis / cum in mouth 这类直给词，别只写"低头"；
   · pov=over_shoulder → 加 over the shoulder, pov ；pov=third → 加 third-person view，不加 pov；
   · framing=close-up → 加 close-up；upper body → upper body；full body → full body；wide → wide shot；
   · focus 指定的角色放第一位（characters[0]），只有它会被自动加权，其余角色一律配角待遇。

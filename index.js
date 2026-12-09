@@ -5,7 +5,9 @@ import { EXT_ID, DEFAULTS, readConfig } from './agent/config.js';
 import { loadST, getRBQ, waitForRBQ, waitForHost, sleep } from './agent/env.js';
 import { runAgentDraw, retagSegment as retagOne } from './agent/pipeline.js';
 import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl, clearMessageDraws } from './agent/render.js';
+import { mountUI } from './agent/ui.js';
 
+const VERSION = '0.4.0';
 const LOG_LIMIT = 400;
 const state = {
   busy: false,
@@ -51,6 +53,7 @@ setRetagImpl((cfg, messageId, seg, cb) => retagOne(cfg, messageId, seg, (m) => {
 function setStatus(text) {
   state.statusText = text;
   if (state.statusEl) state.statusEl.textContent = text;
+  if (state.uiSetStatus) state.uiSetStatus(text);
 }
 
 /** 忙碌时把跑不动的按钮置灰、把「中止」点亮：点了没反应是这类扩展最容易被骂的地方。 */
@@ -61,6 +64,8 @@ function syncBusy() {
     state.abortBtn.style.display = state.busy ? '' : 'none';
   }
   if (state.panel) state.panel.classList.toggle('tt-agent-draw-running', !!state.busy);
+  if (state.fab) state.fab.classList.toggle('ttad-fab-busy', !!state.busy);
+  if (state.abortBtn) state.abortBtn.style.display = state.busy ? '' : 'none';
 }
 
 /** getContext lives on the extensions.js module, not on script.js. */
@@ -177,6 +182,13 @@ function field(labelText, control) {
   return wrap;
 }
 
+function hint(text) {
+  const div = document.createElement('div');
+  div.className = 'tt-agent-draw-hint';
+  div.textContent = text;
+  return div;
+}
+
 function checkbox(key, labelText) {
   const input = document.createElement('input');
   input.type = 'checkbox';
@@ -243,165 +255,56 @@ function textArea(key, labelText, rows = 3) {
   return field(labelText, input);
 }
 
-function buildPanel(st) {
+const builders = { checkbox, numberInput, selectInput, textInput, textArea, hint };
+
+function mountConsole() {
+  const ui = mountUI({
+    state,
+    b: builders,
+    handlers: {
+      version: VERSION,
+      run: () => runOnce({}),
+      dryRun: () => runOnce({ dryRun: true }),
+      abort: () => {
+        state.abort = true;
+        setStatus('中止中…（等当前这一步 API 返回）');
+        log('收到中止指令：本阶段结束后停止', 'warn');
+      },
+      replay: () => replayAll(),
+      wipe: async () => {
+        const ctx = ctxOf();
+        const last = ctx && ctx.chat ? ctx.chat.length - 1 : -1;
+        if (last >= 0) await clearMessage(last);
+      },
+      clearLog: () => {
+        state.logs = [];
+        if (state.logBox) state.logBox.replaceChildren();
+      },
+    },
+  });
+  state.uiSetStatus = ui.setStatus;
+  // 扩展设置里只留一个入口按钮：真正干活的界面在悬浮球里，这里再堆一遍配置只会更难找。
   const root = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
-  if (!root) {
-    log('找不到扩展设置容器，稍后重试', 'warn');
-    return null;
+  if (root) {
+    const card = document.createElement('div');
+    card.className = 'tt-agent-draw-panel';
+    const head = document.createElement('div');
+    head.className = 'tt-agent-draw-header';
+    const title = document.createElement('b');
+    title.textContent = 'TT Agent Draw · 多轮生图';
+    const badge = document.createElement('span');
+    badge.className = 'tt-agent-draw-badge';
+    badge.textContent = 'v' + VERSION;
+    head.append(title, badge);
+    const openBtn = document.createElement('button');
+    openBtn.className = 'menu_button';
+    openBtn.type = 'button';
+    openBtn.textContent = '打开控制台';
+    openBtn.addEventListener('click', () => ui.open());
+    card.append(head, hint('生图按钮、日志与全部配置都在右下角悬浮球里（可拖动位置）。这里只留入口，避免和几十个扩展折叠块抢地方。'), openBtn);
+    root.appendChild(card);
   }
-  const details = document.createElement('div');
-  details.className = 'tt-agent-draw-panel';
-  details.id = 'tt-agent-draw-panel';
-
-  const header = document.createElement('div');
-  header.className = 'tt-agent-draw-header';
-  const title = document.createElement('b');
-  title.textContent = 'TT Agent Draw · 多轮生图';
-  const badge = document.createElement('span');
-  badge.className = 'tt-agent-draw-badge';
-  badge.textContent = 'RBQ 智能生图';
-  header.append(title, badge);
-
-  const actions = document.createElement('div');
-  actions.className = 'tt-agent-draw-actions';
-
-  const runBtn = document.createElement('button');
-  runBtn.className = 'menu_button';
-  runBtn.textContent = '对最新消息生图';
-  runBtn.addEventListener('click', () => runOnce({}));
-
-  const dryBtn = document.createElement('button');
-  dryBtn.className = 'menu_button';
-  dryBtn.textContent = '仅规划（不出图）';
-  dryBtn.addEventListener('click', () => runOnce({ dryRun: true }));
-
-  const clearBtn = document.createElement('button');
-  clearBtn.className = 'menu_button';
-  clearBtn.textContent = '清空日志';
-  clearBtn.addEventListener('click', () => {
-    state.logs = [];
-    if (state.logBox) state.logBox.replaceChildren();
-  });
-
-  const replayBtn = document.createElement('button');
-  replayBtn.className = 'menu_button';
-  replayBtn.textContent = '重放已有图片';
-  replayBtn.addEventListener('click', () => replayAll());
-
-  const wipeBtn = document.createElement('button');
-  wipeBtn.className = 'menu_button';
-  wipeBtn.type = 'button';
-  wipeBtn.textContent = '清空本消息图片';
-  wipeBtn.title = '删掉最新一条消息里本扩展的卡片与记录（位置乱的旧卡用它收拾）';
-  wipeBtn.addEventListener('click', async () => {
-    const ctx = ctxOf();
-    const last = ctx && ctx.chat ? ctx.chat.length - 1 : -1;
-    if (last < 0) return;
-    wipeBtn.disabled = true;
-    try { await clearMessage(last); } finally { wipeBtn.disabled = false; }
-  });
-
-  const abortBtn = document.createElement('button');
-  abortBtn.className = 'menu_button tt-agent-draw-abort';
-  abortBtn.type = 'button';
-  abortBtn.textContent = '中止';
-  abortBtn.title = '当前这一步停不下来，但下一个阶段不再出发（最多等到本次 API 返回）';
-  abortBtn.style.display = 'none';
-  abortBtn.disabled = true;
-  abortBtn.addEventListener('click', () => {
-    state.abort = true;
-    setStatus('中止中…（等当前这一步 API 返回）');
-    log('收到中止指令：本阶段结束后停止', 'warn');
-  });
-
-  state.actionBtns = [runBtn, dryBtn, replayBtn, wipeBtn];
-  state.abortBtn = abortBtn;
-  actions.append(runBtn, dryBtn, abortBtn, replayBtn, wipeBtn);
-
-  state.statusEl = document.createElement('div');
-  state.statusEl.className = 'tt-agent-draw-status';
-  state.statusEl.textContent = '就绪';
-
-  state.logBox = document.createElement('div');
-  state.logBox.className = 'tt-agent-draw-log';
-
-  const grid = document.createElement('div');
-  grid.className = 'tt-agent-draw-grid';
-  grid.append(
-    checkbox('enabled', '启用管线'),
-  checkbox('interceptTrigger', '接管「开始解析/生成 tag」按钮'),
-    checkbox('autoRun', '新消息自动运行'),
-    checkbox('useWorldInfo', '注入世界书'),
-    checkbox('useLorebook', '注入 RBQ 标签模板'),
-    checkbox('usePersona', '注入 persona'),
-    checkbox('applyCharCaptions', '使用多角色 char_captions'),
-    checkbox('showDebug', '详细日志'),
-    numberInput('contextMessages', '上下文条数', 1, 30),
-    numberInput('maxSegments', '规划段数上限', 1, 12),
-    numberInput('minDrawsPerRun', '最少出图张数', 1, 10),
-    numberInput('maxDrawsPerRun', '最多出图张数', 1, 12),
-    numberInput('criticRounds', '质检回炉轮数', 0, 5),
-    selectInput('pickMode', '取图逻辑', [
-      ['scenes', '分镜归纳后选帧（连贯，推荐）'],
-      ['paragraphs', '按正文段落切分（同 RBQ 原逻辑）'],
-    ]),
-    checkbox('drawAllSegments', '每入选一幕各出一张（多图）'),
-    checkbox('insertAtQuote', '卡片插到正文对应段落'),
-    checkbox('redrawReplaces', '重规划时整组替换旧图'),
-    checkbox('aspectPerPick', '按选帧画幅出图（临时改尺寸后还原）'),
-    numberInput('imagesPerRun', '非「每幕一张」时的张数', 1, 4),
-    numberInput('lorebookTopK', '标签模板命中数', 0, 20),
-    numberInput('debounceMs', '自动触发去抖(ms)', 200, 20000, 100),
-    numberInput('brainTemperature', '取样温度', 0, 1.5, 0.05),
-    textInput('drawReason', '出图来源标记'),
-    textInput('llmBaseUrl', 'LLM Base URL', 'https://api.example.com/v1'),
-    textInput('llmModel', 'LLM 主模型', '[enterprise]gemini-4-argon'),
-    textInput('llmApiKey', 'LLM API Key（留空复用 RBQ）'),
-    textArea('llmModels', '备用模型（逗号分隔，拒答时轮换）', 2),
-    textArea('llmProviders', '多通道（名字|Base URL|Key|模型1, 模型2；一行一个，按顺序降级）', 4),
-    textArea('jailbreak', '系统提示破甲后缀', 4),
-    checkbox('useRbqJailbreak', '复用 RBQ 破甲预设（中文视觉解析引擎，非 Claude 通道）'),
-    checkbox('prefillJson', 'assistant 预填 JSON（跳过开场白/拒答，压制思维链）'),
-    checkbox('useCharMemory', '继承 RBQ 角色外貌记忆（baseTags + 当前服装）'),
-    checkbox('autoWeight', '② 自动配权（主角加强，配角与环境不加）'),
-    numberInput('autoWeightMax', '每个角色最多加权 tag 数', 0, 20),
-  );
-
-  const vlmGrid = document.createElement('div');
-  vlmGrid.className = 'tt-agent-draw-grid';
-  const vlmHint = document.createElement('div');
-  vlmHint.className = 'tt-agent-draw-hint';
-  vlmHint.textContent = '① 视觉复核：出图后把图交给多模态模型验收（人数/外观/服装/体位/崩坏），不合格自动回炉重画一次。关闭时不额外调用任何 API。';
-  vlmGrid.append(
-    checkbox('vlmReview', '启用 VLM 视觉复核'),
-    numberInput('vlmRounds', '复核回炉次数', 0, 3),
-    textInput('vlmModel', '视觉复核模型', '[官逆]gemini-4-argon'),
-    textArea('vlmModels', '视觉复核备用模型（逗号分隔）', 2),
-    textInput('vlmBaseUrl', '视觉复核 Base URL（留空复用主通道）'),
-    textInput('vlmApiKey', '视觉复核 Key（留空复用主通道）'),
-  );
-
-  const advanced = document.createElement('details');
-  advanced.className = 'tt-agent-draw-advanced';
-  const summary = document.createElement('summary');
-  summary.textContent = '高级：质量前缀 / 负面词 / 预算';
-  const advGrid = document.createElement('div');
-  advGrid.className = 'tt-agent-draw-grid';
-  advGrid.append(
-    textArea('qualityPrefix', '质量前缀', 2),
-    textArea('baseNegative', '基础负面词', 3),
-    textArea('charUcDefault', '默认角色负面词', 2),
-    numberInput('maxTagBudget', '单图 tag 上限', 10, 200),
-    numberInput('worldInfoChars', '世界书字符预算', 0, 40000, 500),
-    numberInput('lorebookChars', '标签模板字符预算', 0, 40000, 500),
-    numberInput('characterCardChars', '角色卡字符预算', 0, 20000, 250),
-  );
-  advanced.append(summary, advGrid);
-
-  details.append(header, actions, state.statusEl, grid, advanced, vlmHint, vlmGrid, state.logBox);
-  root.appendChild(details);
-  state.panel = details;
-  return details;
+  return ui;
 }
 
 async function registerSlash() {
@@ -456,7 +359,7 @@ async function bootstrap() {
     log('RBQ 就绪：version ' + (rbq.version || '?') + '，generationContextVersion ' + rbq.api.generationContextVersion);
   }
 
-  buildPanel(st);
+  mountConsole();
 
   const events = st.eventTypes || ctx.eventTypes || {};
   const source = ctx.eventSource;
@@ -499,7 +402,7 @@ async function bootstrap() {
   setTimeout(() => {
     replayAll().catch((err) => console.warn('[tt-agent-draw] 首屏重放失败', err));
   }, 2500);
-  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.9' };
+  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: VERSION };
   log('初始化完成');
 }
 

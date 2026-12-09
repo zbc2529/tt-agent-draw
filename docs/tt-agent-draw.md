@@ -239,3 +239,86 @@ RBQ 真源码在 `zbc2529/rbq-7k2m`（`plugins/smart-draw-trigger.js` 26,051 行
 
 外观档落盘位置：`extension_settings.ttAgentDrawSheets[chatId][角色名] = { name, baseTags, outfit, updatedAt }`，
 和 RBQ 的 `_smartDrawTriggerSettings.characterProfiles` 互不覆盖（那是 RBQ 自己的档，我们只读不写）。
+
+## 10. v0.4.0：悬浮球控制台 · 只出一张的真相 · 贴脸第一人称
+
+这一版解决三件事：**入口**（不再挤在扩展页里）、**张数**（"为什么只出一张"是代码砍的，不是模型）、
+**视角**（贴脸动作默认第一人称，看得见眼睛）。
+
+### 10.1 入口改成悬浮球控制台
+
+- 悬浮球 `.ttad-fab`：48px 圆球，默认贴右边缘，可拖动（`pointerdown/move/up`，位移 >4px 视为拖动、不算点击），
+  位置写 `localStorage.ttAgentDrawFabPos`，窗口 resize 时夹回视口；右上角小圆点 `.ttad-fab-dot` 作状态灯，
+  运行中加 `.ttad-fab-busy` 脉冲。
+- 控制台 `.ttad-console`：`width:min(860px,92vw); height:min(660px,86vh)`，左导航四页 + 右内容区：
+
+  | 页 | 内容 |
+  | --- | --- |
+  | ◎ 概览 | 对最新消息生图 / 仅规划（不出图） / 中止 / 重放已有图片 / 清空本消息图片；状态行；四个快捷 chip；运行日志 |
+  | ≈ 管线 | 上下文条数、规划镜头上限、最少/最多出图张数、质检回炉轮数、取图逻辑、卡片插入、整组替换、标签模板 topK、去抖、温度、注入世界书/标签模板/persona、外观记忆、自动配权 |
+  | ⇄ 通道 | LLM Base URL / Key / 主模型 / 备用模型 / 破甲后缀 / 预览 JSON / 每轮超时 |
+  | ◍ 复核·高级 | VLM 视觉复核开关与模型、复核回炉次数、质量前缀、负面词、预算、出图来源标记 |
+
+- `#extensions_settings2` 里只剩一张卡片：标题 + `v0.4.0` 徽章 + 「打开控制台」按钮。旧面板整体删除。
+- 手机（`@media (max-width:720px)`）：dialog 占满 `100vw/100dvh`、导航变横向横滑、表单单列、日志 45dvh。
+  实测 390×844：`{navRow:true, navWidth:390, dialog:{w:390,h:844,x:0}, overflowX:0}`。
+
+**层级坑（重要）**：控制台一开始被别的扩展盖住 —— `document.elementFromPoint()` 返回的是
+`bai-bai-wi-global-selector-placeholder`（z-index 为 auto），因为它处在更高的层叠上下文里，
+无论给 z-index 写多大都压不过兄弟层的容器。最后是：wrap `z-index:2147483001`、球 `2147483000`，
+并且 wrap 直接挂在 `document.body` 末尾（不挂进任何扩展容器）。
+
+**主题坑**：TT 的 `--SmartThemeBlurTintColor` 是半透明模糊色，直接当背景会让正文透过来，
+对话框必须写实底 `background-color: rgba(20,21,26,0.97)` 再叠渐变。
+
+### 10.2 "只出一张图"的真相
+
+不是模型判断剧情只有一个画面，是 `pipeline.js` 写死：
+
+```js
+// 旧
+const targets = cfg.drawAllSegments
+  ? pickTargets(aligned, maxDraws)
+  : aligned.slice(0, Math.max(1, cfg.imagesPerRun || 1));  // ← imagesPerRun 默认 1
+```
+
+`imagesPerRun` 默认 1，于是不管分镜给了 8 幕，最终只画第一张。v0.4.0 删掉这个分支：
+`const targets = pickTargets(aligned, Number(cfg.maxDrawsPerRun) || 0);`，张数由
+`minDrawsPerRun / maxDrawsPerRun / 字数` 三者决定（6442 字 → 10 镜），并且把决定结果打进日志：
+
+```
+本次计划出图 8 张（入选镜头 8，上限 10）
+实际出图 6 张（段落对齐后从 8 段收敛）      ← 只有两者不等时才出现
+```
+
+dry-run 也打第一行，所以"这次会画几张"在消耗额度前就能看见。
+
+### 10.3 贴脸动作默认第一人称
+
+分镜铁律新增第 8 条：口交 / 深喉 / 舔阴 / 舔乳 / 亲吻 / 乳交默认 `pov=first` ——
+观众就是被服务的人，画面必须有**她抬眼看镜头的脸**，主角只露腹股沟/阴茎根部/手/腿。
+同样动作若给第三人称，NAI 几乎必然画成背影或后脑勺，眼神全丢（这是"不如之前带感"的直接原因）。
+
+tag 合成侧配套：动作含 `fellatio / deepthroat / oral / cunnilingus / paizuri` 且 `pov=first` 时，
+强制加 `looking at viewer, eye contact, upper body`（贴脸再叠 `face focus, close-up`），
+禁止 `from behind / headless / faceless / away from viewer`。
+
+### 10.4 第 8 项质检：外观连续性（实测有效）
+
+critic 第 8 项核对「角色锚点给的发型/瞳色/体型」是否在 tag 里被改写。实测 6442 字，一次就抓到三条：
+
+```
+外观连续性：林师妹档案为 twin low braids（双低麻花辫），但多个 segment 的 base 写成 long black hair
+外观连续性：右侧女弟子档案为 dark brown hair, short bob, side-parted，但写成 long black hair
+外观连续性：左侧女弟子档案为 black hair, long straight, half-tied with white cord, grey eyes，但写成 long black hair, brown eyes
+```
+
+随后 `外观档已更新：5 人` 写回 `extension_settings.ttAgentDrawSheets`，下一轮直接沿用。
+
+### 10.5 升级到 0.4.0
+
+```powershell
+robocopy src\tt-agent-draw TauriTavernData\default-user\extensions\tt-agent-draw /E
+```
+
+然后刷新页面（悬浮球出现即成功）；旧面板里的设置在 `extension_settings.ttAgentDraw` 里原样保留。

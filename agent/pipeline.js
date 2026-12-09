@@ -558,6 +558,8 @@ export async function runAgentDraw(options) {
   trace.plan = plan;
   trace.critic = critic;
 
+  // 只出一张的误会要先在日志里杀掉：dry-run 也要说清这次会画几张。
+  log('本次计划出图 ' + plan.segments.length + ' 张（入选镜头 ' + plan.segments.length + '，上限 ' + (Number(cfg.maxDrawsPerRun) || 0) + '）');
   if (dryRun) {
     onProgress('dry-run：跳过出图');
     // 只规划时把最终会发给 NAI 的 segment 一并回传：centers/caption 是多人崩坏的现场，
@@ -587,9 +589,13 @@ export async function runAgentDraw(options) {
   const aligned = storyboard.scenes.length && decorated.length > storyboard.scenes.length
     ? decorated.slice(0, storyboard.scenes.length)
     : decorated;
-  const targets = cfg.drawAllSegments
-    ? pickTargets(aligned, Number(cfg.maxDrawsPerRun) || 0)
-    : aligned.slice(0, Math.max(1, Number(cfg.imagesPerRun) || 1));
+  // 一张图对应一个入选镜头：这里不再有「只画一张」的分支。
+  // 以前 cfg.drawAllSegments 为 false 时会把 10 个镜头砍成 imagesPerRun（默认 1），
+  // 用户看到的就是「明明分了镜，只出一张」。
+  const targets = pickTargets(aligned, Number(cfg.maxDrawsPerRun) || 0);
+  if (targets.length !== plan.segments.length) {
+    log('实际出图 ' + targets.length + ' 张（段落对齐后从 ' + plan.segments.length + ' 段收敛）');
+  }
   const draws = [];
   const vlmRounds = cfg.vlmReview ? Math.max(0, Number(cfg.vlmRounds) || 0) : 0;
 
