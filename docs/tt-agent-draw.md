@@ -322,3 +322,100 @@ robocopy src\tt-agent-draw TauriTavernData\default-user\extensions\tt-agent-draw
 ```
 
 然后刷新页面（悬浮球出现即成功）；旧面板里的设置在 `extension_settings.ttAgentDraw` 里原样保留。
+
+## 11. v0.4.1：四按钮 / 画风预设 / 兽耳守卫 / 补拍与兜底
+
+### 11.1 为什么上次只出三张
+
+实测抓到的真因不是「上限」而是**段数对不齐**：
+
+```
+{"segs":3,"picks":8,"draws":3}   本次计划出图 3 张（入选镜头 3，上限 10）
+补拍后覆盖：46/106 句 / 11 个镜头
+```
+
+分镜给了 8 个镜头、选帧选了 8 个，但 tag 合成（LLM#4）只回了 3 段，
+`decorated` 又是 `picks[i]` 配 `segments[i]`，于是只有最前面 3 个镜头被画，
+后半段正文一张都没出——这就是「后两张跟内容差别挺大」的来源。
+
+修法（`agent/pipeline.js`）：
+
+- `topUpPlan()`：`picks` 多于已合成段数时，把缺的那些 `pick + 对应 scene` 再要一轮，
+  feedback 里写死「必须逐段输出 N 段」，合并后截到 `maxDrawsPerRun`；失败只告警不中断。
+- `ensureCharacters()`：某段 `characters` 为空时，按 `scene.participants` 从角色锚点补回来
+  （`base` = 名 tag + 发色/瞳色/体型/饰品，`center` 走 C3/B3/D3/A3/E3 排位），
+  否则这一段的 prompt 只剩背景词，NAI 会自由发挥塞人。
+
+两处都插在 `annotateMain()` 之前，保证主角标记与配权仍然正确。
+
+### 11.2 兽耳：按段判定，不做全局负面
+
+第三张图凭空长出兽耳，是因为那一段 `characters` 为空、prompt 只剩
+`portrait, third-person view, full body, {open robe}, dripping fluid, ...`，NAI 自己补了个人。
+
+守卫规则（`agent/render.js`）：本段 `scene` + 正文 `quote` + 角色 `base/outfit/action`
+全部没有兽类线索时，负面词追加
+`animal ears, animal ear fluff, cat ears, fox ears, wolf ears, kemonomimi, tail`；
+一旦命中 `FURRY_RE`（兽耳/狐耳/狐妖/妖狐/半妖/kitsune/furry…）就自动放行，
+所以以后玩狐妖不会被误伤。开关是 `guardNonFurry`（默认开）。
+
+空镜还会额外加 `no humans, scenery` + 负面 `people, solo, 1girl, 1boy`，避免「没人的段落被画成人像」。
+
+### 11.3 视角只由一个地方给
+
+实测同一条 prompt 里并存过：
+
+```
+pov, first-person view, close-up, face visible, landscape, third-person view
+```
+
+`scene` 里模型自己写的 `third-person view` 与 `shotTags()` 给的 `pov` 打架，NAI 自己挑一个——
+这就是「重写之后不是第一人称了」的一半原因（另一半是段里没存 `pov`）。
+
+- `dropViewTokens()`：只要 `shotTags()` 有输出，就先把 `scene` 里的
+  `pov / first-person view / third-person view / from behind / from above / from below / over the shoulder` 清掉。
+- `toRBQSegment` 返回值补上 `pov / framing / focus`，卡片存档与「重写」都靠它复原。
+
+### 11.4 卡片四个按钮，四种语义
+
+| 按钮 | 调什么 | 变什么 | 成本 |
+| --- | --- | --- | --- |
+| 🔄 重绘 | 复用本卡的 tag，重新 `generateSdtImage` | 只换随机种子 | 1 张图 |
+| ✍️ 重写 | `retagSegment()` → 只重跑第 5 段 tag 合成 | 内容跟着正文更正，视角/画风不变 | 1 次 LLM + 1 张图 |
+| 🎨 换画风 | `stripQualityPrefix()` + `styleSegment()` | 只换画师串/风格词，内容 tag 不动 | 1 张图 |
+| 🎬 重规划 | `runOnce({ messageId, force:true })` | 分镜→选帧→锚点→tag→质检全重算 | 最贵 |
+
+重画成功后旧 `cacheId` 会被 `dropImageRecord()` 删掉，记录里始终一段一图，刷新不会叠卡。
+
+`force:true` 的意义：不受 `redrawReplaces` 开关限制，明确要求重排这一条时先整组撤图。
+
+### 11.5 画风预设与打样
+
+「管线」页新增画风区，格式一行一条 `名称|tags`，默认五条：
+
+```
+默认|best quality, amazing quality, very aesthetic, absurdres
+厚涂|best quality, amazing quality, very aesthetic, painterly, thick painting, muted colors, detailed shading
+赛璐璐|best quality, amazing quality, very aesthetic, anime coloring, cel shading, clean lineart, flat color
+水彩|best quality, amazing quality, very aesthetic, watercolor (medium), soft wash, paper texture, delicate lines
+电影感|best quality, amazing quality, very aesthetic, cinematic lighting, film grain, depth of field, dramatic shadows
+```
+
+- 卡片上的「🎨 换画风」按这个列表轮换，并在 toast 里报当前风格名。
+- 每条右侧「打样」用固定主体 `1girl, solo, upper body, looking at viewer, simple background`
+  出一张 220px 缩略图，存 `localStorage` 的 `ttAgentDrawStyleThumb::<名称>`；
+  打样不进聊天记录、不进 IndexedDB 卡片，随便点。
+- `stripQualityPrefix()` 先剥掉旧画风词再套新的，避免换一次叠一层（这是最容易踩的坑）。
+
+### 11.6 顺手修的小问题
+
+- 全身镜头里 `views` 已含 `head to toe`，末尾又补 `from head to toe` → `dropTag()` 去重。
+- 面板画风区窄屏不溢出：`.ttad-style-row` 用 flex + `min-width:0` + 省略号。
+
+### 11.7 升级到 0.4.1
+
+```powershell
+robocopy src\tt-agent-draw TauriTavernData\default-user\extensions\tt-agent-draw /E
+```
+
+刷新页面后版本徽标应显示 `v0.4.1`；`cfgVersion` 会自动补 `stylePresets` / `guardNonFurry` 等新键。

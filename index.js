@@ -4,10 +4,10 @@
 import { EXT_ID, DEFAULTS, readConfig } from './agent/config.js';
 import { loadST, getRBQ, waitForRBQ, waitForHost, sleep } from './agent/env.js';
 import { runAgentDraw, retagSegment as retagOne } from './agent/pipeline.js';
-import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl, clearMessageDraws } from './agent/render.js';
+import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl, clearMessageDraws, parseStyles, styleSegment, drawPreview, imageToDataUrl } from './agent/render.js';
 import { mountUI } from './agent/ui.js';
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 const LOG_LIMIT = 400;
 const state = {
   busy: false,
@@ -94,7 +94,7 @@ function lastTargetIndex() {
   return { index: null, message: null };
 }
 
-async function runOnce({ messageId = null, dryRun = false } = {}) {
+async function runOnce({ messageId = null, dryRun = false, force = false } = {}) {
   if (state.busy) {
     log('已有任务在跑，忽略本次触发', 'warn');
     return null;
@@ -120,7 +120,8 @@ async function runOnce({ messageId = null, dryRun = false } = {}) {
   }, 1000);
   try {
     // 整组替换：同一段正文再规划一次，旧的那一组必须先撤掉，否则卡片越叠越多。
-    if (!dryRun && state.cfg.redrawReplaces) {
+    // force = 用户从卡片上点「重规划」：明确要求重排这一条，所以不受 redrawReplaces 开关限制。
+    if (!dryRun && (force || state.cfg.redrawReplaces)) {
       const cleared = await clearMessageDraws(state.cfg, target.index);
       if (cleared) log('整组替换：先撤掉这条消息上 ' + cleared + ' 张旧图');
     }
@@ -257,6 +258,81 @@ function textArea(key, labelText, rows = 3) {
 
 const builders = { checkbox, numberInput, selectInput, textInput, textArea, hint };
 
+// 打样缩略图存 localStorage：只是给面板看画风用的，丢了重打一张就行，不值得进 IndexedDB。
+const THUMB_PREFIX = 'ttAgentDrawStyleThumb::';
+const PREVIEW_SEG = {
+  scene: '1girl, solo, upper body, looking at viewer, simple background',
+  negative: 'lowres, bad anatomy, extra digits',
+  characters: [],
+  label: 'style-preview',
+  quote: '',
+  aspect: 'square',
+  pov: '',
+  framing: 'upper body',
+  focus: '',
+};
+
+function readThumb(label) {
+  try { return localStorage.getItem(THUMB_PREFIX + label) || ''; } catch { return ''; }
+}
+function writeThumb(label, dataUrl) {
+  try { localStorage.setItem(THUMB_PREFIX + label, dataUrl); } catch { /* 配额满了就算了 */ }
+}
+
+/** 「管线」页的画风列表：每条一行 缩略图 + 名称 + 打样。打样不写聊天记录、不进卡片。 */
+function renderStyleBox(box) {
+  if (!box) return;
+  box.replaceChildren();
+  const styles = parseStyles(state.cfg);
+  if (!styles.length) {
+    const tip = document.createElement('div');
+    tip.className = 'ttad-hint';
+    tip.textContent = '还没有画风预设。上面每行写一条「名称|tags」。';
+    box.appendChild(tip);
+    return;
+  }
+  for (const style of styles) {
+    const row = document.createElement('div');
+    row.className = 'ttad-style-row';
+    const thumb = document.createElement('img');
+    thumb.className = 'ttad-style-thumb';
+    thumb.alt = style.label;
+    thumb.src = readThumb(style.label);
+    const name = document.createElement('span');
+    name.className = 'ttad-style-name';
+    name.textContent = style.label;
+    name.title = style.tags;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'menu_button';
+    btn.textContent = '打样';
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const original = btn.textContent;
+      btn.textContent = '出图中…';
+      try {
+        const seg = styleSegment(state.cfg, PREVIEW_SEG, style.tags);
+        const out = await drawPreview(state.cfg, seg, (p) => { if (p) btn.textContent = String(p).slice(0, 12); });
+        // imageToDataUrl 只认 blob / cacheId；缩不下来就退回 blob URL 先看着（刷新会失效，无所谓）。
+        const dataUrl = await imageToDataUrl(out, 220, 0.7);
+        const src = dataUrl || out.url || '';
+        if (src) {
+          thumb.src = src;
+          if (dataUrl) writeThumb(style.label, dataUrl);
+        }
+      } catch (err) {
+        log('打样失败（' + style.label + '）：' + (err && err.message ? err.message : err), 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = original;
+      }
+    });
+    row.append(thumb, name, btn);
+    box.appendChild(row);
+  }
+}
+
 function mountConsole() {
   const ui = mountUI({
     state,
@@ -280,6 +356,7 @@ function mountConsole() {
         state.logs = [];
         if (state.logBox) state.logBox.replaceChildren();
       },
+      renderStyles: (box) => renderStyleBox(box),
     },
   });
   state.uiSetStatus = ui.setStatus;

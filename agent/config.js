@@ -60,6 +60,19 @@ export const DEFAULTS = {
   // 继承 RBQ 的角色外貌记忆（baseTags + currentOutfit，按聊天存档）
   useCharMemory: true,
   qualityPrefix: 'best quality, amazing quality, very aesthetic, absurdres',
+  // 画风预设：一行一条「名称|tags」。卡片上的「换画风重绘」按这个列表轮换，
+  // 只换画风词（qualityPrefix），不动角色与动作 tag，所以同一张图能出不同画风。
+  stylePresets: [
+    '默认|best quality, amazing quality, very aesthetic, absurdres',
+    '厚涂|best quality, amazing quality, very aesthetic, painterly, thick painting, muted colors, detailed shading',
+    '赛璐璐|best quality, amazing quality, anime coloring, cel shading, clean lineart, flat color',
+    '水彩|best quality, amazing quality, watercolor (medium), soft wash, paper texture, delicate lines',
+    '电影感|best quality, amazing quality, cinematic lighting, film grain, depth of field, dramatic shadows',
+  ].join('\n'),
+  styleIndex: 0,
+  // 非兽类负面守卫：只在「这一段正文/角色里没有任何兽类线索」时，临时把 animal ears/tail
+  // 加进这一段 negative。不做全局负面，否则以后玩狐妖会被一起打死。
+  guardNonFurry: true,
   baseNegative: 'lowres, bad anatomy, bad hands, extra hands, fused fingers, mutated hands, extra limbs, too many fingers, worst quality, low quality, jpeg artifacts, text, watermark, signature, multiple views, extra digits',
   charUcDefault: 'multiple views, text, watermark, bad anatomy',
   applyCharCaptions: true,

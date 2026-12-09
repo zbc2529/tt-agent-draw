@@ -257,6 +257,36 @@
 .ttad-abort { border-color: rgba(255, 107, 107, 0.7) !important; }
 .ttad-log { max-height: 42vh; }
 
+/* ── 画风预设：每条一行 缩略图 + 名称 + 打样 ───────────── */
+.ttad-styles { display: flex; flex-direction: column; gap: 6px; }
+.ttad-style-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.ttad-style-thumb {
+  width: 56px;
+  height: 56px;
+  flex: 0 0 56px;
+  object-fit: cover;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.25);
+}
+.ttad-style-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.9em;
+}
+.ttad-style-row .menu_button { margin: 0; flex: 0 0 auto; }
+.ttad-hint { font-size: 0.82em; opacity: 0.6; }
+
 /* ── 窄屏：整屏抽屉 + 顶部横滑标签 ─────────────────────── */
 @media (max-width: 720px) {
   .ttad-fab { width: 44px; height: 44px; right: 12px; }

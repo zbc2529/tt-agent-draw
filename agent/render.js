@@ -37,6 +37,9 @@ export function dedupeTags(text, limit = 80) {
 const QUALITY_WORDS = /^(best quality|amazing quality|very aesthetic|absurdres|highres|high quality|masterpiece|latest|newest)$/i;
 const ANATOMY_RE = /(hair|bangs|ponytail|twin ?tails?|braid|eyes?|iris|skin|breasts?|nipples?|areola|thighs?|waist|hips?|stomach|abs|collar ?bone|tattoo|scar|freckles?|horns?|ears?|tail|wings?|muscle)/i;
 const ACTION_RE = /(hand|hands|finger|fingers|holding|grip|grabbing|straddling|kneeling|sitting|lying|on back|on side|all fours|cowgirl|missionary|fellatio|cunnilingus|paizuri|handjob|riding|spread|bent|arch|leaning|embracing|hugging|kissing|licking|sucking|penetrat|insertion|thrust|climaxing)/i;
+// 白色/浅色衣料在浅色背景上最容易被 NAI 画成"没有衣服"，主角的衣服词也给一层加权，
+// 让模型把衣料当成主体画出来（配角不加，避免整幅图全是高权重的衣服）。
+const OUTFIT_RE = /(robe|dress|hanfu|kimono|qipao|cheongsam|skirt|shirt|clothing|clothes|outfit|garment|silk)/i;
 
 function stripBrace(tag) {
   return String(tag == null ? '' : tag).replace(/^\{+/, '').replace(/\}+$/, '').trim();
@@ -76,7 +79,7 @@ export function autoWeightCaption(caption, isMain, max = 6) {
       used += 1;
       return '{' + tag + '}';
     }
-    if (ACTION_RE.test(tag)) {
+    if (ACTION_RE.test(tag) || OUTFIT_RE.test(tag)) {
       used += 1;
       return '{' + tag + '}';
     }
@@ -211,6 +214,37 @@ function needHeadSafe(seg) {
   return /full body|全身|wide|广角|全景/.test(framing);
 }
 
+// NAI 收到「pov, first-person view, ..., third-person view」这种自相矛盾的 tag 时会自己挑一个，
+// 实测经常挑成第三人称——用户看到的「重写后不是第一人称了」一半来自这里。
+// 视角词只允许由一个地方给：shotTags()。scene 里模型自己写的视角词先清掉。
+const VIEW_TOKENS = new Set([
+  'pov', 'first-person view', 'first person view', 'third-person view', 'third person view',
+  'from behind', 'from above', 'from below', 'over the shoulder', 'pov hands', 'pov crotch',
+]);
+function dropViewTokens(text) {
+  return String(text || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((t) => !VIEW_TOKENS.has(t.toLowerCase()))
+    .join(', ');
+}
+
+// 兽耳守卫：只在**这一段正文/角色里没有任何兽类/妖类线索**时才加。
+// 不做全局负面 tag——用户以后要玩狐妖，全局加 animal ears 会把狐妖一起打死。
+const FURRY_RE = /(animal ears|cat ears|fox ears|wolf ears|kemonomimi|fluffy tail|fox tail|cat tail|兽耳|狐耳|猫耳|狐妖|妖狐|半妖|兽人|兽化|狐仙|猫妖|kitsune|furry)/i;
+const NON_FURRY_NEG = 'animal ears, animal ear fluff, cat ears, fox ears, wolf ears, kemonomimi, tail';
+
+/** 去掉某个 tag（用于 headSafe 分支里避免 "head to toe" 与 "from head to toe" 同时出现）。 */
+function dropTag(text, tag) {
+  const key = String(tag || '').toLowerCase();
+  return String(text || '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => t && t.toLowerCase() !== key)
+    .join(', ');
+}
+
 function shotTags(seg) {
   const pov = POV_TAGS[String(seg.pov || '').toLowerCase().trim()] || POV_TAGS[String(seg.pov || '').trim()] || '';
   const framing = FRAMING_TAGS[String(seg.framing || '').toLowerCase().trim()] || FRAMING_TAGS[String(seg.framing || '').trim()] || '';
@@ -220,15 +254,24 @@ export function toRBQSegment(cfg, seg) {
   // NAI v5 对开头的构图词不敏感，会为了画性器官把上半身裁掉；
   // 景别要求全身/广角时，把构图词挪到末尾（末尾权重更高）并显式要求 zoomed out。
   const headSafe = needHeadSafe(seg);
+  const views = shotTags(seg);
+  // 只有我们自己给出了视角词时才清 scene 里的（否则等于把模型唯一一次视角表达也删了）。
+  const rawScene = views ? dropViewTokens(seg.scene) : String(seg.scene || '');
+  const source = Array.isArray(seg.characters) ? seg.characters : [];
+  const hasPerson = source.length > 0;
   const scene = dedupeTags(
     stripQualityBraces(
       headSafe
-        ? [cfg.qualityPrefix, seg.scene, shotTags(seg) + ', zoomed out, from head to toe'].filter(Boolean).join(', ')
-        : [cfg.qualityPrefix, shotTags(seg), seg.scene].filter(Boolean).join(', '),
+        ? [
+            cfg.qualityPrefix,
+            // scene 里模型常自己写 "full body, head to toe"，末尾再补一句就重复了，先剥掉。
+            dropTag(rawScene, 'head to toe'),
+            dropTag(views, 'head to toe') + ', zoomed out, from head to toe',
+          ].filter(Boolean).join(', ')
+        : [cfg.qualityPrefix, views, rawScene, hasPerson ? '' : 'no humans, scenery'].filter(Boolean).join(', '),
     ),
     cfg.maxTagBudget,
   );
-  const source = Array.isArray(seg.characters) ? seg.characters : [];
   const hasMain = source.some((c) => c && c.main === true);
   // 全景镜头关掉 use_coords：char_caption 的坐标框会把每个角色各自"框"成一张胸像，
   // 于是四女同框时头全被裁掉。让 NAI 按整幅构图自己排。
@@ -255,18 +298,98 @@ export function toRBQSegment(cfg, seg) {
     };
   }).filter((c) => c.caption);
 
+  // 兽耳守卫只在「这一段没有任何兽类线索」时生效：本段或者角色档案提到狐妖/兽耳就自动放行。
+  const furryText = [rawScene, seg.quote || '', ...source.map((c) => [c.base, c.outfit, c.action].join(' '))].join(', ');
+  const furryGuard = cfg.guardNonFurry !== false && !FURRY_RE.test(furryText) ? NON_FURRY_NEG : '';
+
   return {
     scene,
-    negative: dedupeTags([seg.negative, needHeadSafe(seg) ? HEAD_SAFE_NEG : '', cfg.baseNegative].filter(Boolean).join(', '), 60),
+    negative: dedupeTags([
+      seg.negative,
+      needHeadSafe(seg) ? HEAD_SAFE_NEG : '',
+      hasPerson ? '' : 'people, solo, 1girl, 1boy',
+      furryGuard,
+      cfg.baseNegative,
+    ].filter(Boolean).join(', '), 60),
     characters: cfg.applyCharCaptions ? characters : [],
     label: String(seg.label || ""),
     quote: String(seg.quote || ""),
     aspect: String(seg.aspect || "landscape"),
+    // 视角/景别必须跟着段一起存：卡片存档(slimSeg)与「重写」都靠它复原第一人称。
+    pov: String(seg.pov || ""),
+    framing: String(seg.framing || ""),
+    focus: String(seg.focus || ""),
   };
 }
 
 export function buildDrawPrompt(seg) {
   return seg.scene;
+}
+
+/**
+ * 画风预设解析：一行一条「名称|tags」。格式错的行直接跳过，不让一条脏数据毁掉整张列表。
+ */
+export function parseStyles(cfg) {
+  return String((cfg && cfg.stylePresets) || '')
+    .split(/\r?\n/)
+    .map((line) => String(line || '').trim())
+    .filter(Boolean)
+    .map((line) => {
+      const at = line.indexOf('|');
+      const label = at > 0 ? line.slice(0, at).trim() : line;
+      const tags = at > 0 ? line.slice(at + 1).trim() : line;
+      return { label, tags };
+    })
+    .filter((s) => s.tags);
+}
+
+/**
+ * 存档里的 scene 已经拼过 qualityPrefix；换画风前必须先把旧画风词剥掉，
+ * 否则每换一次就叠一层画风，最后变成一锅粥。
+ */
+export function stripQualityPrefix(cfg, scene) {
+  const tokens = String((cfg && cfg.qualityPrefix) || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  let out = String(scene || '');
+  for (const token of tokens) out = out.split(token).join(',');
+  return out.replace(/(,\s*){2,}/g, ', ').replace(/^[\s,]+|[\s,]+$/g, '').trim();
+}
+
+/**
+ * 换画风重绘：只替换 qualityPrefix（画师串/风格词），其余 tag 原样保留。
+ * 这样"同一张图换个画风"和"重写 tag"是两件事，不会互相污染。
+ */
+export function styleSegment(cfg, seg, styleTags) {
+  return toRBQSegment({ ...cfg, qualityPrefix: String(styleTags || cfg.qualityPrefix || '') }, seg);
+}
+
+/**
+ * 打样：用固定主体出 1 张图，只为看画风。不写进聊天记录、不进 IndexedDB 卡片，
+ * 只把缩略图给面板用，所以不需要 messageId。
+ */
+export async function drawPreview(cfg, seg, onProgress = () => {}) {
+  const api = getRBQ()?.api;
+  if (!api) throw new Error('RBQ 未加载');
+  const prompt = buildDrawPrompt(seg);
+  const restore = cfg.aspectPerPick ? await applyAspect(api, 'landscape') : null;
+  let result = null;
+  try {
+    if (typeof api.generateSdtImage === 'function') {
+      result = await api.generateSdtImage(seg, prompt, cfg.drawReason, {}, (p) => onProgress(typeof p === 'string' ? p : ''));
+    } else if (typeof api.generateImage === 'function') {
+      result = await api.generateImage(prompt, cfg.drawReason, {}, (p) => onProgress(typeof p === 'string' ? p : ''));
+    } else {
+      throw new Error('RBQ 没有可用的生图入口');
+    }
+  } finally {
+    if (restore) restore();
+  }
+  if (!result || !result.cacheId) throw new Error('生图未返回图片');
+  const url = await resolveImageUrl(api, result);
+  return { ...result, prompt, url };
 }
 
 const ASPECT_SIZE = { landscape: [1216, 832], portrait: [832, 1216], square: [1024, 1024] };
@@ -695,64 +818,100 @@ function attachCardActions(cfg, messageId, seg, wrapper, result) {
   const bar = document.createElement('div');
   bar.className = 'tt-agent-draw-actions';
 
-  const again = document.createElement('button');
-  again.type = 'button';
-  again.className = 'tt-agent-draw-btn tt-agent-draw-redraw';
-  again.textContent = '🔄 重画';
-  again.title = '按这张卡所在的那段正文重写 tag 再出图（按住 Shift 只换随机种子）';
-  again.addEventListener('click', async (ev) => {
-    ev.preventDefault();
-    ev.stopPropagation();
-    if (again.disabled) return;
-    again.disabled = true;
-    const label = again.textContent;
-    const reseedOnly = ev.shiftKey;
-    again.textContent = reseedOnly ? '⏳ 换种子' : '⏳ 重写 tag';
+  // 四个按钮四种语义，别混：
+  //   重绘 = 同一套 tag 换种子（便宜、只变随机性）
+  //   重写 = 回到正文重跑这一段的 tag（改内容，不改画风）
+  //   换画风 = 同一套内容 tag 换画师串（改风格，不改内容）
+  //   重规划 = 整条管线重来（分镜/选帧/质检全重算，最贵）
+  let cursor = 0; // 这一张卡自己的画风轮换位置，从当前预设开始
+
+  const mkBtn = (text, cls, title) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tt-agent-draw-btn ' + cls;
+    btn.textContent = text;
+    btn.title = title;
+    return btn;
+  };
+
+  const applyResult = async (target, out) => {
+    const replaced = String(wrapper.dataset.ttCacheId || '');
+    if (replaced && out.cacheId && replaced !== String(out.cacheId)) {
+      await dropImageRecord(cfg, messageId, replaced);
+    }
+    const url = await resolveImageUrl(getRBQ()?.api, out);
+    if (!url) return false;
+    fillCardManually(wrapper, url);
+    wrapper.dataset.ttCacheId = String(out.cacheId || '');
+    cardState.set(wrapper.dataset.ttCardId, { messageId, seg: target, cacheId: out.cacheId });
+    const stamp = wrapper.querySelector('.tt-agent-draw-meta');
+    if (stamp) stamp.textContent = 'seed ' + (out.seed || '-') + ' · ' + Math.round(out.durationMs || 0) + 'ms';
+    return true;
+  };
+
+  const runDraw = async (btn, busy, pick) => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const original = btn.textContent;
+    btn.textContent = '⏳ ' + busy;
     try {
-      let target = seg;
-      if (!reseedOnly) {
-        // 关键：重画跟着正文走。用这张卡的 quote 反查原文，重新跑第 5 段 tag 合成，
-        // 而不是复用上一轮的 prompt（复用等于把旧错误再画一遍）。
-        const fresh = await retagSegment(cfg, messageId, seg, (m) => console.log('[tt-agent-draw] ' + m));
-        if (fresh && fresh.scene) target = fresh;
-      }
-      const replaced = String(wrapper.dataset.ttCacheId || '');
+      const target = await pick();
+      if (!target || !target.scene) return;
+      seg = target;
       const out = await drawSegment(cfg, messageId, target, () => {});
-      if (replaced && out.cacheId && replaced !== String(out.cacheId)) {
-        await dropImageRecord(cfg, messageId, replaced);
-      }
-      const url = await resolveImageUrl(getRBQ()?.api, out);
-      if (url) {
-        fillCardManually(wrapper, url);
-        wrapper.dataset.ttCacheId = String(out.cacheId || '');
-        cardState.set(wrapper.dataset.ttCardId, { messageId, seg: target, cacheId: out.cacheId });
-        const stamp = wrapper.querySelector('.tt-agent-draw-meta');
-        if (stamp) stamp.textContent = 'seed ' + (out.seed || '-') + ' · ' + Math.round(out.durationMs || 0) + 'ms';
-      }
+      await applyResult(target, out);
     } catch (err) {
       console.warn('[tt-agent-draw] 重画失败', err);
       window.toastr?.error?.('重画失败：' + (err && err.message ? err.message : err));
     } finally {
-      again.disabled = false;
-      again.textContent = label;
+      btn.disabled = false;
+      btn.textContent = original;
     }
+  };
+
+  const reseed = mkBtn('🔄 重绘', 'tt-agent-draw-redraw', '同一套 tag 只换随机种子（不会更贴正文）');
+  reseed.addEventListener('click', (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    runDraw(reseed, '换种子', async () => seg);
   });
 
-  const replan = document.createElement('button');
-  replan.type = 'button';
-  replan.className = 'tt-agent-draw-btn tt-agent-draw-replan';
-  replan.textContent = '🎬 重规划';
-  replan.title = '重新走一遍六段管线（分镜/选帧/质检会重来）';
+  const retag = mkBtn('✍️ 重写', 'tt-agent-draw-retag', '回到这片卡对应的正文，重新跑这一段 tag 合成（视角/画风不变）');
+  retag.addEventListener('click', (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    runDraw(retag, '重写 tag', async () => {
+      const fresh = await retagSegment(cfg, messageId, seg, (m) => console.log('[tt-agent-draw] ' + m));
+      return fresh && fresh.scene ? fresh : seg;
+    });
+  });
+
+  const restyle = mkBtn('🎨 换画风', 'tt-agent-draw-restyle', '保持内容 tag 不动，只换画师串/风格词，再出一张');
+  restyle.addEventListener('click', (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    const styles = parseStyles(cfg);
+    if (styles.length < 2) {
+      window.toastr?.warning?.('先在控制台「管线」页填两条以上画风预设');
+      return;
+    }
+    cursor = (cursor + 1) % styles.length;
+    const style = styles[cursor];
+    restyle.title = '当前：' + style.label + '（再点换下一个）';
+    window.toastr?.info?.('换画风：' + style.label);
+    runDraw(restyle, '换画风', async () => styleSegment(cfg, { ...seg, scene: stripQualityPrefix(cfg, seg.scene) }, style.tags));
+  });
+
+  const replan = mkBtn('🎬 重规划', 'tt-agent-draw-replan', '整条管线重来：分镜→选帧→锚点→tag→质检→出图（最贵）');
   replan.addEventListener('click', async (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
     const root = window.__TT_AGENT_DRAW__;
     if (!root || typeof root.runOnce !== 'function') return;
     replan.disabled = true;
-    try { await root.runOnce({ messageId }); } finally { replan.disabled = false; }
+    const original = replan.textContent;
+    replan.textContent = '⏳ 重规划';
+    try { await root.runOnce({ messageId, force: true }); } finally { replan.disabled = false; replan.textContent = original; }
   });
 
-  bar.append(again, replan);
+  bar.append(reseed, retag, restyle, replan);
   wrapper.appendChild(bar);
 }
 

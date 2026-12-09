@@ -297,6 +297,67 @@ function normalizePlan(json) {
 }
 
 /**
+ * tag 合成经常「少给段」：明明 picks 有 8 个，模型只回 3 段（输出长度/惰性）。
+ * 以前的对齐逻辑直接用 picks[i] 配 segments[i]，于是 3 段对应的是**最前面 3 个镜头**，
+ * 后半段正文一张没画——用户看到的「后两张跟内容差别很大」就是这么来的。
+ * 这里做确定性补齐：缺的镜头再单独要一次，最多补一次，补不到就照实说。
+ */
+async function topUpPlan(cfg, ctx, storyboard, picks, assets, plan, log) {
+  const all = asArray(picks?.picks);
+  const cap = Math.max(1, Number(cfg.maxDrawsPerRun) || all.length);
+  const want = Math.min(all.length, cap);
+  if (!want || plan.segments.length >= want) return plan;
+  const missing = all.slice(plan.segments.length);
+  const ids = new Set(missing.map((p) => String(p.sceneId || '')));
+  const scenes = storyboard.scenes.filter((s) => ids.has(String(s.id || '')));
+  if (!scenes.length) return plan;
+  log('tag 合成只给了 ' + plan.segments.length + ' 段，还差 ' + missing.length + ' 段，单独补一轮', 'warn');
+  try {
+    const prompt = buildTagPrompt(cfg, ctx, { scenes }, { picks: missing }, assets,
+      '上一轮段数不够。这一轮**必须**逐段输出 ' + missing.length + ' 段，与本次 picks 一一对应，一段都不能少。');
+    const extra = normalizePlan(await callBrain(cfg, 4, prompt.system, prompt.user, SCHEMAS.segment, log));
+    plan.segments = plan.segments.concat(extra.segments).slice(0, cap);
+    log('补段后共 ' + plan.segments.length + ' 段');
+  } catch (e) {
+    log('补段失败（按已有段出图）：' + (e && e.message ? e.message : e), 'warn');
+  }
+  return plan;
+}
+
+/**
+ * 段里没有角色 = 把构图权交给 NAI，它会自己塞人（这次塞了个兽耳路人）。
+ * 分镜里明明写了参与者，说明是 tag 模型漏了——按锚点补回来，别让画面空着。
+ */
+function ensureCharacters(plan, storyboard, picks, assets, log) {
+  const pool = asArray(assets?.characters);
+  if (!pool.length) return 0;
+  let added = 0;
+  plan.segments.forEach((seg, i) => {
+    if (asArray(seg.characters).length) return;
+    const pick = picks.picks[i] || {};
+    const scene = storyboard.scenes.find((s) => String(s.id) === String(pick.sceneId)) || storyboard.scenes[i] || {};
+    const names = asArray(scene.participants).map((p) => String(p.name || '')).filter(Boolean);
+    const picked = names
+      .map((n) => pool.find((a) => String(a.name || a.nameTag || '').includes(n) || n.includes(String(a.name || ''))))
+      .filter(Boolean);
+    const list = picked.length ? picked : [];
+    if (!list.length) return;
+    seg.characters = list.map((a, ci) => ({
+      name: String(a.name || a.nameTag || ''),
+      name_tag: String(a.nameTag || ''),
+      base: [a.nameTag, a.hair, a.eyes, a.body, a.accessories].filter(Boolean).join(', '),
+      outfit: String(a.outfit || ''),
+      action: '',
+      center: ['C3', 'B3', 'D3', 'A3', 'E3'][ci] || 'C3',
+      uc: '',
+    })).filter((c) => c.base || c.outfit);
+    if (seg.characters.length) added++;
+  });
+  if (added) log('补角色：' + added + ' 段没有角色（空镜会被塞路人），已按锚点补上');
+  return added;
+}
+
+/**
  * ② 权重自动配权需要知道"这一帧谁才是主角"：分镜里的 focus 字段 + 选帧的 emphasis
  * 就是导演给的答案，交给代码判定，不让 tag 模型自己拍脑袋决定谁被加强。
  */
@@ -418,10 +479,15 @@ export async function retagSegment(cfg, messageId, seg, log = () => {}) {
     environment: '',
     mood: '',
     shot: '',
+    // 视角必须带进来：不带的话重写出来的段 pov 为空，shotTags 什么都不加，
+    // 模型就按正文自己瞎挑——这就是「重写之后口交变第三人称」的根因。
+    pov: String(seg.pov || ''),
+    framing: String(seg.framing || ''),
+    focus: String(seg.focus || ''),
     sourceQuote: paragraph.slice(0, 40),
   };
   const storyboard = { scenes: [one] };
-  const picks = { picks: [{ sceneId: 'redo1', emphasis: String(seg.label || ''), aspect: String(seg.aspect || 'landscape') }] };
+  const picks = { picks: [{ sceneId: 'redo1', emphasis: String(seg.label || ''), aspect: String(seg.aspect || 'landscape'), pov: String(seg.pov || '') }] };
   const assets = { characters: chars.map((c) => ({ name: c.name, name_tag: c.name_tag || '', base: c.base || '' })) };
   const tagPrompt = buildTagPrompt(cfg, ctx, storyboard, picks, assets, '');
   const plan = normalizePlan(await callBrain(cfg, 4, tagPrompt.system, tagPrompt.user, SCHEMAS.segment, log));
@@ -443,7 +509,15 @@ export async function retagSegment(cfg, messageId, seg, log = () => {}) {
       center: c.center || old.center || undefined,
     };
   });
-  const out = toRBQSegment(cfg, { ...fresh, quote: one.sourceQuote, aspect: picks.picks[0].aspect });
+  const out = toRBQSegment(cfg, {
+    ...fresh,
+    quote: one.sourceQuote,
+    aspect: picks.picks[0].aspect,
+    // 模型不会返回 pov（它只回 tag），视角一律沿用原卡，不允许重写时被改掉。
+    pov: String(seg.pov || ''),
+    framing: String(seg.framing || ''),
+    focus: String(seg.focus || ''),
+  });
   log('单段重写：' + out.scene.slice(0, 60) + (out.characters.length ? ' / ' + out.characters.map((c) => c.name).join(', ') : ' / 无角色'));
   return out;
 }
@@ -551,6 +625,8 @@ export async function runAgentDraw(options) {
     feedback = ['评分：' + (critic?.score ?? '?'), '问题：' + asArray(critic?.issues).join('；'), '修改指令：' + String(critic?.instructions || '')].join('\n');
   }
 
+  plan = await topUpPlan(cfg, ctx, storyboard, picks, assets, plan, log);
+  ensureCharacters(plan, storyboard, picks, assets, log);
   annotateMain(plan, storyboard, picks);
   ensureProtagonist(plan, storyboard, picks, assets, ctx, log);
   // 外观档：把这一轮定下来的发色/体型/服装按聊天存下来，下次同一角色直接沿用，不必每章重猜。

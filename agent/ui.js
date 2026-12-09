@@ -259,8 +259,23 @@ export function mountUI({ state, b, handlers }) {
       b.numberInput('autoWeightMax', '每个角色最多加权 tag 数', 0, 20),
       b.textInput('drawReason', '出图来源标记'),
     );
+    // 画风预设：卡片上的「🎨 换画风」按这个列表轮换。打样只为看风格，
+    // 用固定主体 + 缩略图，不写聊天记录，所以随便点都不会把记录搞乱。
+    const styleBox = el('div', 'ttad-styles');
+    state.styleBox = styleBox;
+    const styleField = b.textArea('stylePresets', '画风预设（一行「名称|tags」，第一条是默认）', 5);
+    const rerenderStyles = () => {
+      try { handlers.renderStyles?.(styleBox); } catch (err) { console.warn('[tt-agent-draw] 画风区渲染失败', err); }
+    };
+    styleField.querySelector('textarea')?.addEventListener('change', rerenderStyles);
+    queueMicrotask(rerenderStyles);
+
     const box = el('div', 'ttad-stack');
-    box.append(el('div', 'ttad-label', '上下文与镜头'), g, el('div', 'ttad-label', '注入内容'), g2);
+    box.append(
+      el('div', 'ttad-label', '上下文与镜头'), g,
+      el('div', 'ttad-label', '注入内容'), g2,
+      el('div', 'ttad-label', '画风预设'), styleField, styleBox,
+    );
     return box;
   };
 
