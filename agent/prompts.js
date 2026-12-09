@@ -44,6 +44,7 @@ export const SCHEMAS = {
             pov: { type: 'string', description: "first（第一人称/主观视角，能看到主角自己身体的一部分）| third（第三人称旁观）| over_shoulder（过肩视角）" },
             focus: { type: 'string', description: '这一张图唯一的主体角色名；其他人只是陪衬，可以只露局部或不在画面内' },
             framing: { type: 'string', description: 'close-up（特写/器官或局部）| upper body（半身）| full body（全身）| wide（广角全景）' },
+            angle: { type: 'string', description: '机位类别 A|B|C|D|E|F|G：A 主观POV B 过肩/背后 C 上帝视角大俯视 D 仰视 E 侧面剖面 F 局部特写 G 反射媒介。用于配额检查，必须覆盖多类' },
             coverage: {
               type: 'array',
               items: { type: 'string' },
@@ -178,7 +179,8 @@ export const RULES = `你是 NAI（NovelAI Diffusion V4/V5）专业提示词工�
 9. 每个角色的 caption 必须以人数+性别开头（1girl, / 1boy, / 2girls,）；这是 NAI V4/V5 把描述绑定到具体人物的锚点，缺了它多人图必然串角色、多手多脚。
 10. name_tag 只能是 ASCII（英文/罗马字）。中文名在 NAI 里是纯噪声还会挤掉外观词：非已有 IP 角色一律写 "Name (original)"，不要写中文名。
 11. 位置用 5x5 网格：列 A-E 从左到右，行 1-5 从上到下（C3 正中）。同一张图里各角色中心必须互不重合——重合会被 NAI 当成一个主体糊在一起；单人特写用 C3，双人并排用 B3/D3，三人用 B3/C3/D3。
-12. 每个角色的 caption 要能独立成图：发色/发型/瞳色/体型 + 当前服装状态 + 具体动作，缺任一项就算不合格。场景共享信息（地点/光照/道具）只写进 scene。`;
+12. 每个角色的 caption 要能独立成图：发色/发型/瞳色/体型 + 当前服装状态 + 具体动作，缺任一项就算不合格。场景共享信息（地点/光照/道具）只写进 scene。
+13. 手部动作写成「哪只手 + 动词 + 哪个部位」，左手右手可以同时做不同的事，全部并列写出来（例：right hand groping her breast, left hand fingering her pussy, left hand holding sword）。禁止含糊复数（hands, groping）和不写部位的悬空手；正文写明左右就照抄，没写则按姿势合理分派，两只手不许写成同一个动作。`;
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -205,7 +207,7 @@ function clip(text, max) {
   return s.slice(0, max) + '…';
 }
 
-export function buildStoryboardPrompt(ctx, gaps, limit) {
+export function buildStoryboardPrompt(ctx, gaps, limit, minShots = 0) {
   const cardText = ctx.cards.map((c) => [
     '### 角色：' + c.name,
     c.description ? '描述：' + c.description : '',
@@ -217,6 +219,7 @@ export function buildStoryboardPrompt(ctx, gaps, limit) {
 
   const worldText = ctx.worldInfo.entries.slice(0, 24).map((e) => '- [' + e.world + '/' + e.comment + '] ' + e.content).join('\n');
   const maxShots = Math.max(1, Number(limit) || 6);
+  const minShotsWanted = Math.min(maxShots, Math.max(0, Number(minShots) || 0));
 
   const system = `你是漫画分镜师。任务：把【待分镜正文】拆成一组**各自独立成图的镜头**（shot）。
 
@@ -240,18 +243,36 @@ export function buildStoryboardPrompt(ctx, gaps, limit) {
 6. **景别必须写清（framing 字段，四选一）**：close-up（器官/局部特写）、upper body（半身）、full body（全身）、wide（广角全景）。特写镜头不要塞进全身信息。
 7. focus 只写一个角色名：这张图观众第一眼应该看谁。
 
-三、镜头数量
-- 按**动作数**决定，不按段落数决定：正文里有几个彼此不同的动作焦点，就给几个镜头。
-- 上限 ${maxShots} 个。宁可多一张，也不要让两个动作挤进一张图。
-- 只有完全重复、无新增信息的节拍才合并。
+三、镜头数量（硬指标，不满足就重写）
+- 至少 ${minShotsWanted} 个镜头，上限 ${maxShots} 个。任何情况下镜头数都不得少于 ${minShotsWanted}。
+- 按**动作数**决定而多于按段落数决定：正文里有几个彼此不同的动作焦点，就给几个镜头。
+- 正文动作不够多时，用下面三种补位镜头凑到下限，每个补位镜头仍必须出自正文：
+  1. 单人立绘：像女角色照镜子一样仔细写穿着（发型、发饰、衣料、腰封、鞋袜逐件写），动作可以是整理衣襟、扶剑、正坐、对镜自视。
+  2. 环境或道具空镜：地点细节加关键道具特写（玉尺、法器、缅铃、贞操带锁），画面里不出现人。
+  3. 同一节拍的第二视角：先第三人称交代身体关系，再第一人称给接触点特写，两张都要写，且必须有可见差异。
+- 宁可多一张，也不要让两个动作挤进一张图；只有完全重复、无新增信息的节拍才合并。
 
-四、coverage（漏拍检查，必填）
+四、机位配额（防止全是特写、防止两张图视角一样）
+- 每个镜头必须填 angle，取值 A-G：A 主观POV（观察者肢体入前景）；B 过肩/背后；C 上帝视角大俯视全景；D 仰视压迫；E 侧面剖面（from_side / profile）；F 局部特写（结合部/手/脚/脸）；G 反射媒介（镜面/水面/门缝）。
+- 至少覆盖 3 个类别；镜头数 ≥5 时至少 4 个类别。
+- angle=A（pov=first）不得超过镜头总数的 40%；第 1 个镜头禁止 A、禁止 E。
+- E 类全组最多 1 个，且相邻两镜不得同为 E。
+- 不得连续两镜同一个 framing；同一个 angle 出现超过 2 次视为偷懒。
+- 至少 1 个镜头是 full body 或 wide（交代空间与全身），至少 1 个是 close-up 或 F 类（交代细节）。
+
+五、主角必须入画（用户人设在场时）
+- 主角（用户人设名）在这一段正文里参与动作时，不许把他从画面里省掉：
+  · pov=first 的镜头：把主角的手/腿/阴茎/腹部写进 beats 作为前景（正文写"我看到自己的吊插入"，画面就必须有它）；
+  · 第三人称镜头：主角必须出现在 participants 里。
+- 只有正文明确写他"站在门外/没参与/被绑在一边看不见"时才允许缺席，且要在 beats 里写明原因。
+
+六、coverage（漏拍检查，必填）
 - 每个镜头用 coverage 数组列出它真正拍到的正文句子（逐字复制，每句 10-60 字）。
 - 正文里每一句"有画面"的描写都必须被某个镜头的 coverage 覆盖；纯心理、比喻、评论句不必覆盖。
 - 程序会做逐字比对，算漏拍率并打印出来；漏掉的句子会被回喂给下一轮。
 
-五、输出
-- 只输出 JSON，字段：scenes[]，每项包含 id/title/beats/participants[]/environment/mood/shot/pov/focus/framing/coverage/nudity/sourceQuote。
+七、输出
+- 只输出 JSON，字段：scenes[]，每项包含 id/title/beats/participants[]/environment/mood/shot/pov/focus/framing/angle/coverage/nudity/sourceQuote。
 - 顶层必须是一个对象，且唯一内容键是 scenes 数组：{"scenes":[{...},{...}]}。禁止把 scene/location/characters/acts 之类字段摊平到顶层（程序会当成只有一幕，多幕信息全部丢失）。`;
 
   const history = ctx.messages.slice(0, -1);
@@ -269,14 +290,17 @@ export function buildStoryboardPrompt(ctx, gaps, limit) {
 }
 
 export function buildFramePrompt(cfg, ctx, storyboard) {
-  const maxPicks = Math.max(1, Number(cfg.maxSegments) || 3);
+  const maxPicks = Math.max(1, Number(cfg.maxDrawsPerRun) || Number(cfg.maxSegments) || 3);
+  const minPicks = Math.min(maxPicks, Math.max(1, Number(cfg.minDrawsPerRun) || 1));
   const system = `你是插画导演。给定分镜清单，选出最值得画成图的画面，并决定构图。
 规则：
 - 优先选择动作明确、人物关系清楚、视觉信息密集的一刻，而不是纯对话或空镜。
 - 若多个场景连续且共享同一批人物，可以只保留一张最有张力的。
 - aspect：横版多人互动用 landscape，单人立绘/特写用 portrait。
 - sceneId 必须严格等于分镜清单里已有的 id，不得自造、不得选清单外的场景。
-- 最多输出 ${maxPicks} 个 pick，按画面表现力从强到弱排序。
+- 输出 ${minPicks} 到 ${maxPicks} 个 pick，按画面表现力从强到弱排序；少于 ${minPicks} 个即不合格。
+- 场景不够时允许同一个 sceneId 出两到三个不同机位的 pick（一个第三人称关系镜、一个第一人称接触点特写、一个单人立绘），并在 reason 里写清差异；但每个 sceneId 最多 3 个。
+- 至少 1 个 pick 是单人立绘或空镜（aspect 用 portrait），用来交代人物穿着与场景。
 - emphasis 写 2-4 个必须出现在画面上的元素，只能用【正文】里出现过的具体信息，供后续校验。
 - 只输出 JSON：picks[]。`;
   const user = '## 正文\n' + ctx.targetText + '\n\n## 分镜清单\n' + dump(storyboard);
@@ -331,6 +355,7 @@ export function buildTagPrompt(cfg, ctx, storyboard, picks, assets, feedback) {
 - center 用 5x5 网格（A-E 列 × 1-5 行）：单人特写 C3；双人并排 B3 与 D3；三人 B3/C3/D3；四人 A3/B4 之类错开。**同图内两个角色的 center 绝不允许相同**，重合是多人崩坏的头号原因。
 - 每个 caption 以 "1girl," / "1boy," 开头，紧接外观与服装，最后写动作；角色 caption 里不要再写 1girl count 之外的全局人数。
 - 全裸时 caption 不写任何衣物 tag；半脱写 shirt lift / clothes pull / partially undressed；已撕裂写 torn clothes。同一角色只保留一个主要性行为。
+- 手部要分左右写到部位：右手揉胸、左手扣穴这类双动作是合法的，必须两句都写（right hand groping her breast, left hand fingering her pussy）；不要用 hands 这种复数含糊词，也不要只写一只手而让另一只凭空消失。
 - 若正文明确出现性器官/体液/插入等具体行为，必须在 action 与 scene 里如实写明对应 tag。
 - 一张图只画一个时间点；不要把连续动作塞进同一张图。
 - segments 数量必须与"选帧"里的 picks 数量完全相同，顺序一一对应，每段画且只画该 pick 对应的那一幕。
@@ -395,10 +420,13 @@ export function buildCriticPrompt(cfg, ctx, segmentPlan, emphasis) {
 4. 场景对不对：地点、时间、道具是否与正文一致。
 5. tag 卫生：是否有中文残留、重复 tag、互相矛盾 tag、无意义堆砌、超过 70 个。
 6. 角色分离：是否把某个角色的外观写进了 scene 或别人的 caption。
+7. 手部：每只手是否都写了左右与具体部位；正文写明左手玩奶右手扣穴这类双动作时，两个动作都必须出现在 action 里（漏一只手算实质问题）；出现含糊复数 hands 也算问题。
+8. 外观连续性：若给了「已记录的角色外貌」（外观档），同一角色的发色/体型/标志物/衣饰必须与档案一致；只有正文明确写出变化（染发、剪短、换衣、受伤）才允许改，凭空换发型换胸围算实质问题。
 只输出 JSON：{verdict, score, issues[], instructions}。
 verdict 只能是 approve 或 revise；只要存在任一实质问题就必须 revise。`;
   const user = '## 正文（唯一事实来源）\n' + ctx.targetText
     + '\n\n## 导演标注的关键元素（仅提示，与正文冲突时以正文为准）\n' + (emphasis || '（无）')
+    + (memoryLines(ctx) ? '\n\n## 已记录的角色外貌（外观档，第 8 项按这个东西核对）\n' + memoryLines(ctx) : '')
     + '\n\n## 待检 tag 方案\n' + dump(segmentPlan);
   return { system, user };
 }

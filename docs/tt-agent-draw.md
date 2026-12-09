@@ -218,3 +218,24 @@ RBQ 的 smart-draw-trigger 会在消息里渲染这个按钮，点了走它自�
 实测（合欢蜀山 mesid=2，6442 字）：点重画 → 日志 `单段重写：… / 主盘问者, 简言` → 2.9s 完成，
 cacheId `kite-1796798123155-ek70aqar` → `kite-1796798179052-z9jr9xio`，新图是「掀袍见礼」这一幕
 （白袍掀起、露出贞操带与锁链、两名弟子），seed 382305871 / 3726ms，截图 `.tmp/out/redraw-fixed.png`。
+
+## 9. v0.3.9：镜头配额、整组替换、主角兜底、外观档、可中止
+
+这一版不是加功能，是把「一张图怎么分、分完怎么收」这四件事钉成确定性规则。
+RBQ 真源码在 `zbc2529/rbq-7k2m`（`plugins/smart-draw-trigger.js` 26,051 行 + `prompt/V41.txt`），
+本版的分镜契约与可见性隔离表全部按 V41 重写。
+
+| 能力 | 落地位置 | 判据 |
+| --- | --- | --- |
+| 张数下限 | `config.js: minDrawsPerRun=5`；`pipeline.js: drawShotLimit` = clamp(ceil(字数/700), floor, maxSegments) | 6442 字 → 10 个镜头起 |
+| 机位配额 | `prompts.js` 分镜第「四」条 + `pipeline.js: checkShotMix` | ≥3 类；≥5 镜时 ≥4 类；POV ≤40%；首镜禁 A/E；侧面 ≤1 且相邻不为 E |
+| 首镜强制改写 | `pipeline.js: normalizeStoryboard` 末尾 | `E→C`，同时 pov=third、framing=wide（只改 angle 无效，出图读的是 pov/framing） |
+| 补拍择优 | `pipeline.js` 补拍块 | 比的是 `covered` 句数，不是镜头数（实测 8 镜 39/106 → 10 镜 21/106，镜头多反而画得少） |
+| 整组替换 | `render.js: clearMessageDraws` + `index.js: runOnce` | 重规划前按 `reason === drawReason` 删旧记录与旧卡，RBQ 自己画的图不动 |
+| 主角兜底 | `pipeline.js: ensureProtagonist` | participants 有他但 characters 没他 → 补一条（外观取锚点/记忆） |
+| 外观档 | `context.js: saveCharSheet / readOwnSheet` | 按聊天分档存 `baseTags + outfit`，读的时候盖过 RBQ 档案；critic 第 8 项核对连续性 |
+| 可中止 | `index.js: state.abort` + `pipeline.js: halt()` | 阶段边界检查，按钮置灰/计时/中止可用 |
+| 面板 | `index.js` | 最少/最多出图张数、规划段数上限 12、整组替换开关 |
+
+外观档落盘位置：`extension_settings.ttAgentDrawSheets[chatId][角色名] = { name, baseTags, outfit, updatedAt }`，
+和 RBQ 的 `_smartDrawTriggerSettings.characterProfiles` 互不覆盖（那是 RBQ 自己的档，我们只读不写）。

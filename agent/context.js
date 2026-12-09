@@ -89,7 +89,76 @@ function sanitizeBase(text) {
   return String(text || '').split(',').map((s) => s.trim()).filter((s) => s && !COUNT_TOKENS.test(s)).join(', ');
 }
 
-function readCharMemory(ext, ctx) {
+const SHEETS_KEY = 'ttAgentDrawSheets';
+
+/** 本扩展自己写的外观档（按聊天分档）：一次定下来的发色/体型/服装，下一章直接沿用。 */
+function readOwnSheet(ext, chatKey) {
+  try {
+    const all = ext && ext.extension_settings && ext.extension_settings[SHEETS_KEY];
+    const sheet = all && chatKey ? all[chatKey] : null;
+    if (!sheet || typeof sheet !== 'object') return [];
+    return Object.entries(sheet).map(([key, v]) => ({
+      name: String((v && v.name) || key),
+      baseTags: sanitizeBase(String((v && v.baseTags) || '')),
+      outfit: String((v && v.outfit) || ''),
+      locked: true,
+    })).filter((x) => x.baseTags || x.outfit);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 把这一轮定下来的外观与服装落进外观档。
+ * 不落库的话每章都重新猜一遍发色/胸围/衣饰，同一个人在不同图里越长越不像。
+ */
+export async function saveCharSheet(cfg, ctx, assets, plan, log = () => {}) {
+  if (!cfg || !cfg.useCharMemory) return 0;
+  const chatKey = String((ctx && ctx.chatId) || '').replace(/\.jsonl$/i, '');
+  if (!chatKey) return 0;
+  const anchors = Array.isArray(assets && assets.characters) ? assets.characters : [];
+  if (!anchors.length) return 0;
+  const outfits = new Map();
+  for (const seg of (plan && plan.segments) || []) {
+    for (const c of (seg && seg.characters) || []) {
+      const name = String(c.name || '');
+      const outfit = String(c.outfit || '');
+      if (name && outfit && !outfits.has(name)) outfits.set(name, outfit);
+    }
+  }
+  try {
+    const { st, ext } = await loadST();
+    const settings = ext.extension_settings;
+    if (!settings) return 0;
+    if (!settings[SHEETS_KEY] || typeof settings[SHEETS_KEY] !== 'object') settings[SHEETS_KEY] = {};
+    const bucket = settings[SHEETS_KEY][chatKey] || (settings[SHEETS_KEY][chatKey] = {});
+    let saved = 0;
+    for (const a of anchors) {
+      const name = String(a.name || '');
+      if (!name) continue;
+      // 锚点的字段是 nameTag/hair/eyes/body/accessories，没有 base。
+      const baseTags = sanitizeBase([a.nameTag || a.name_tag, a.hair, a.eyes, a.body, a.accessories].filter(Boolean).join(', '));
+      const outfit = String(a.outfit || outfits.get(name) || '');
+      const prev = bucket[name] || {};
+      if (!baseTags && !outfit && !prev.baseTags) continue;
+      bucket[name] = {
+        name,
+        baseTags: baseTags || prev.baseTags || '',
+        outfit: outfit || prev.outfit || '',
+        updatedAt: Date.now(),
+      };
+      saved += 1;
+    }
+    st && st.saveSettingsDebounced && st.saveSettingsDebounced();
+    if (saved) log('外观档已更新：' + saved + ' 人');
+    return saved;
+  } catch (err) {
+    log('外观档写入失败：' + (err && err.message ? err.message : err), 'warn');
+    return 0;
+  }
+}
+
+function readRbqMemory(ext, ctx) {
   try {
     const store = ext && ext.extension_settings && ext.extension_settings.st_scene_trigger
       && ext.extension_settings.st_scene_trigger._smartDrawTriggerSettings;
@@ -153,6 +222,32 @@ function readCharMemory(ext, ctx) {
   } catch {
     return { source: '', approx: false, list: [] };
   }
+}
+
+/**
+ * RBQ 档案只是素材之一：本扩展自己写的外观档优先覆盖（它来自真实正文 + 质检回合），
+ * 两者按角色名合并，本档有值就盖掉 RBQ 的值。
+ */
+function readCharMemory(ext, ctx) {
+  const base = readRbqMemory(ext, ctx) || { source: '', approx: false, list: [] };
+  const chatKey = String((ctx && ctx.chatId) || '').replace(/\.jsonl$/i, '');
+  const own = readOwnSheet(ext, chatKey);
+  if (!own.length) return base;
+  const list = (base.list || []).slice();
+  const byName = new Map(list.map((x) => [x.name, x]));
+  for (const o of own) {
+    const cur = byName.get(o.name);
+    if (cur) {
+      cur.baseTags = o.baseTags || cur.baseTags;
+      cur.outfit = o.outfit || cur.outfit;
+      cur.locked = true;
+    } else {
+      list.push(o);
+      byName.set(o.name, o);
+    }
+  }
+  const source = base.source ? base.source + ' + 外观档' : '外观档';
+  return { source, approx: base.approx, list };
 }
 
 export async function buildSceneContext(cfg, messageId, log = () => {}) {

@@ -4,7 +4,7 @@
 import { EXT_ID, DEFAULTS, readConfig } from './agent/config.js';
 import { loadST, getRBQ, waitForRBQ, waitForHost, sleep } from './agent/env.js';
 import { runAgentDraw, retagSegment as retagOne } from './agent/pipeline.js';
-import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl } from './agent/render.js';
+import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl, clearMessageDraws } from './agent/render.js';
 
 const LOG_LIMIT = 400;
 const state = {
@@ -19,6 +19,10 @@ const state = {
   logBox: null,
   statusEl: null,
   autoTimer: null,
+  abort: false,
+  abortBtn: null,
+  actionBtns: [],
+  statusText: '就绪',
 };
 
 function log(message, level = 'info') {
@@ -45,7 +49,18 @@ function log(message, level = 'info') {
 setRetagImpl((cfg, messageId, seg, cb) => retagOne(cfg, messageId, seg, (m) => { log(m); if (cb) cb(m); }));
 
 function setStatus(text) {
+  state.statusText = text;
   if (state.statusEl) state.statusEl.textContent = text;
+}
+
+/** 忙碌时把跑不动的按钮置灰、把「中止」点亮：点了没反应是这类扩展最容易被骂的地方。 */
+function syncBusy() {
+  for (const btn of state.actionBtns || []) btn.disabled = state.busy;
+  if (state.abortBtn) {
+    state.abortBtn.disabled = !state.busy;
+    state.abortBtn.style.display = state.busy ? '' : 'none';
+  }
+  if (state.panel) state.panel.classList.toggle('tt-agent-draw-running', !!state.busy);
 }
 
 /** getContext lives on the extensions.js module, not on script.js. */
@@ -79,6 +94,7 @@ async function runOnce({ messageId = null, dryRun = false } = {}) {
     log('已有任务在跑，忽略本次触发', 'warn');
     return null;
   }
+  state.abort = false;
   const st = state.st;
   if (!st) {
     log('SillyTavern 上下文尚未就绪', 'error');
@@ -90,15 +106,26 @@ async function runOnce({ messageId = null, dryRun = false } = {}) {
     return null;
   }
   state.busy = true;
-  setStatus('运行中…');
+  syncBusy();
+  setStatus(dryRun ? '规划中…' : '运行中…');
   const started = Date.now();
+  const tick = setInterval(() => {
+    if (!state.busy) return;
+    setStatus(state.statusText + ' · ' + Math.round((Date.now() - started) / 1000) + 's');
+  }, 1000);
   try {
+    // 整组替换：同一段正文再规划一次，旧的那一组必须先撤掉，否则卡片越叠越多。
+    if (!dryRun && state.cfg.redrawReplaces) {
+      const cleared = await clearMessageDraws(state.cfg, target.index);
+      if (cleared) log('整组替换：先撤掉这条消息上 ' + cleared + ' 张旧图');
+    }
     const result = await runAgentDraw({
       cfg: state.cfg,
       messageId: target.index,
       dryRun,
       log: (m, lvl) => log(m, lvl),
       onProgress: (t) => setStatus(t),
+      shouldStop: () => state.abort,
     });
     state.lastRun = result;
     if (!dryRun && target.message && target.message.extra) {
@@ -111,11 +138,15 @@ async function runOnce({ messageId = null, dryRun = false } = {}) {
     setStatus(result.ok ? '完成（' + (result.draws?.length || 0) + ' 张，' + Math.round((Date.now() - started) / 1000) + 's）' : '出图失败，见日志');
     return result;
   } catch (err) {
-    log('任务失败：' + (err && err.message ? err.message : String(err)), 'error');
-    setStatus('失败：' + (err?.message || err));
+    const msg = err && err.message ? err.message : String(err);
+    log('任务失败：' + msg, 'error');
+    setStatus(/已中止/.test(msg) ? '已中止' : '失败：' + msg);
+    window.toastr?.error?.('tt-agent-draw：' + msg);
     return null;
   } finally {
+    clearInterval(tick);
     state.busy = false;
+    syncBusy();
   }
 }
 
@@ -270,7 +301,22 @@ function buildPanel(st) {
     try { await clearMessage(last); } finally { wipeBtn.disabled = false; }
   });
 
-  actions.append(runBtn, dryBtn, replayBtn, wipeBtn);
+  const abortBtn = document.createElement('button');
+  abortBtn.className = 'menu_button tt-agent-draw-abort';
+  abortBtn.type = 'button';
+  abortBtn.textContent = '中止';
+  abortBtn.title = '当前这一步停不下来，但下一个阶段不再出发（最多等到本次 API 返回）';
+  abortBtn.style.display = 'none';
+  abortBtn.disabled = true;
+  abortBtn.addEventListener('click', () => {
+    state.abort = true;
+    setStatus('中止中…（等当前这一步 API 返回）');
+    log('收到中止指令：本阶段结束后停止', 'warn');
+  });
+
+  state.actionBtns = [runBtn, dryBtn, replayBtn, wipeBtn];
+  state.abortBtn = abortBtn;
+  actions.append(runBtn, dryBtn, abortBtn, replayBtn, wipeBtn);
 
   state.statusEl = document.createElement('div');
   state.statusEl.className = 'tt-agent-draw-status';
@@ -291,7 +337,9 @@ function buildPanel(st) {
     checkbox('applyCharCaptions', '使用多角色 char_captions'),
     checkbox('showDebug', '详细日志'),
     numberInput('contextMessages', '上下文条数', 1, 30),
-    numberInput('maxSegments', '规划段数上限', 1, 5),
+    numberInput('maxSegments', '规划段数上限', 1, 12),
+    numberInput('minDrawsPerRun', '最少出图张数', 1, 10),
+    numberInput('maxDrawsPerRun', '最多出图张数', 1, 12),
     numberInput('criticRounds', '质检回炉轮数', 0, 5),
     selectInput('pickMode', '取图逻辑', [
       ['scenes', '分镜归纳后选帧（连贯，推荐）'],
@@ -299,6 +347,7 @@ function buildPanel(st) {
     ]),
     checkbox('drawAllSegments', '每入选一幕各出一张（多图）'),
     checkbox('insertAtQuote', '卡片插到正文对应段落'),
+    checkbox('redrawReplaces', '重规划时整组替换旧图'),
     checkbox('aspectPerPick', '按选帧画幅出图（临时改尺寸后还原）'),
     numberInput('imagesPerRun', '非「每幕一张」时的张数', 1, 4),
     numberInput('lorebookTopK', '标签模板命中数', 0, 20),
@@ -450,7 +499,7 @@ async function bootstrap() {
   setTimeout(() => {
     replayAll().catch((err) => console.warn('[tt-agent-draw] 首屏重放失败', err));
   }, 2500);
-  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.7' };
+  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.9' };
   log('初始化完成');
 }
 

@@ -331,6 +331,32 @@ export async function dropImageRecord(cfg, messageId, cacheId) {
   return true;
 }
 
+/**
+ * 整组替换：重新规划一条消息之前，先把这条消息上本扩展画过的记录与卡片全撤掉。
+ * 不这么做的话每点一次「重规划」就往上叠一组，同一条正文挂十几张卡，还分不清哪张是新的。
+ * 只删 reason 等于本扩展标记的记录，RBQ 自己画的、别的插件的图都不动。
+ */
+export async function clearMessageDraws(cfg, messageId) {
+  if (!Number.isInteger(messageId)) return 0;
+  const reason = String((cfg && cfg.drawReason) || 'tt-agent-draw');
+  const container = findTextContainer(messageId);
+  if (container) container.querySelectorAll('.tt-agent-draw-card').forEach((n) => n.remove());
+  const { ext } = await loadST();
+  const ctx = ext.getContext();
+  const message = ctx && ctx.chat ? ctx.chat[messageId] : null;
+  if (!message || !message.extra) return 0;
+  const list = Array.isArray(message.extra.rbq_images) ? message.extra.rbq_images : [];
+  const next = list.filter((r) => !r || String(r.reason || '') !== reason);
+  const removed = list.length - next.length;
+  if (!removed) return 0;
+  message.extra.rbq_images = next;
+  if (message.extra.rbq_image && String(message.extra.rbq_image.reason || '') === reason) {
+    message.extra.rbq_image = next.length ? next[next.length - 1] : null;
+  }
+  try { if (typeof ctx.saveChat === 'function') await ctx.saveChat(); } catch (err) { console.warn('[tt-agent-draw] 整组替换后保存失败', err); }
+  return removed;
+}
+
 export async function drawSegment(cfg, messageId, seg, onProgress = () => {}) {
   const rbq = getRBQ();
   const api = rbq && rbq.api;

@@ -1,6 +1,6 @@
 // The agent loop: 分镜 → 选帧 → 角色锚点 → tag 合成 → 自检回炉 → 出图
 
-import { buildSceneContext } from './context.js';
+import { buildSceneContext, saveCharSheet } from './context.js';
 import { callBrain, callVision } from './llm.js';
 import { SCHEMAS, buildStoryboardPrompt, buildFramePrompt, buildAssetsPrompt, buildTagPrompt, buildCriticPrompt, buildVlmPrompt } from './prompts.js';
 import { toRBQSegment, drawSegment, renderCard, imageToDataUrl } from './render.js';
@@ -104,10 +104,12 @@ function pickTargets(list, limit) {
 }
 
 function drawShotLimit(cfg, text) {
-  const cap = Math.max(1, Number(cfg.maxSegments) || 6);
+  const cap = Math.max(1, Number(cfg.maxSegments) || 10);
   const per = Math.max(200, Number(cfg.shotCharsPer) || 700);
   const chars = squash(text || '').length;
-  return Math.min(cap, Math.max(1, Math.ceil(chars / per)));
+  // 下限是「最少几张图」而不是「正文多长」：短正文也要画满 minDrawsPerRun（立绘/空镜/第二视角补位）。
+  const floor = Math.min(cap, Math.max(1, Number(cfg.minDrawsPerRun) || 1));
+  return Math.min(cap, Math.max(floor, Math.ceil(chars / per)));
 }
 // 这段正文常常是人设/世界书/剧情推进指令的混合体，不是纯叙事。
 // 这些句子永远不该参与漏拍统计，否则补拍会把指令当成剧情去画。
@@ -161,6 +163,7 @@ function normalizeStoryboard(json, targetText, limit, log = () => {}) {
     pov: String(s?.pov || ''),
     focus: String(s?.focus || ''),
     framing: String(s?.framing || ''),
+    angle: String(s?.angle || '').trim().toUpperCase().slice(0, 1),
     coverage: asArray(s?.coverage).map((x) => String(x || '')).filter(Boolean),
     nudity: String(s?.nudity || ''),
     sourceQuote: String(s?.sourceQuote || ''),
@@ -170,10 +173,21 @@ function normalizeStoryboard(json, targetText, limit, log = () => {}) {
   const dropped = scenes.length - kept.length;
   const usable = kept.length ? kept : scenes;
   if (!usable.length) throw new Error('分镜结果为空，模型没有产出可用场景');
+  // 首镜禁主观 POV / 禁侧面：这两条模型口头答应、实际照旧（实测第一镜仍是 E）。
+  // 只改 angle 等于没改——出图读的是 pov/framing，三样必须一起改，否则开场就糊在半身侧脸上。
+  const head = usable[0];
+  if (head && ['A', 'E', 'F'].includes(String(head.angle || ''))) {
+    log('首镜改写：' + String(head.angle || '?') + ' → C（「' + head.title + '」改成第三人称全景，开场先交代空间）', 'warn');
+    head.angle = 'C';
+    head.pov = 'third';
+    head.framing = 'wide';
+  }
   return { scenes: usable, dropped };
 }
 
-function normalizePicks(json, scenes) {
+function normalizePicks(json, scenes, cfg) {
+  const minPicks = Math.max(1, Number(cfg && cfg.minDrawsPerRun) || 1);
+  const maxPicks = Math.max(minPicks, Number(cfg && cfg.maxDrawsPerRun) || minPicks);
   const picks = asArray(json?.picks).map((p) => ({
     sceneId: String(p?.sceneId || scenes[0].id),
     reason: String(p?.reason || ''),
@@ -186,7 +200,81 @@ function normalizePicks(json, scenes) {
   if (!picks.length) {
     picks.push({ sceneId: scenes[0].id, reason: '默认取第一个场景', aspect: 'landscape', shot: scenes[0].shot, characterCount: scenes[0].participants.length, pov: '', emphasis: scenes[0].beats });
   }
-  return { picks };
+  // 张数下限：选帧模型经常只给 2–3 个 pick，导致「一跑只有两张图」。
+  // 这里确定性地补到 minDrawsPerRun：先用没被选过的场景，再用同一场景的第二机位（竖构图立绘）。
+  let guard = 0;
+  while (picks.length < minPicks && scenes.length && guard < 40) {
+    guard += 1;
+    const used = new Set(picks.map((x) => x.sceneId));
+    const fresh = scenes.find((s) => !used.has(s.id));
+    const target = fresh || scenes[picks.length % scenes.length];
+    const variant = picks.filter((x) => x.sceneId === target.id).length;
+    picks.push({
+      sceneId: target.id,
+      reason: fresh ? '补位：这一幕还没被画过' : '补位：同一幕的第 ' + (variant + 1) + ' 机位',
+      aspect: variant ? 'portrait' : 'landscape',
+      shot: target.shot || '',
+      characterCount: asArray(target.participants).length,
+      pov: variant === 1 ? 'first' : (target.pov || 'third'),
+      emphasis: target.beats || '',
+    });
+  }
+  return { picks: picks.slice(0, maxPicks) };
+}
+
+/** 机位分布统计：全特写 / 全是同一个视角时，这里会先报出来，而不是等画歪了才发现。 */
+function checkShotMix(scenes) {
+  const counts = {};
+  for (const s of scenes) {
+    const key = String(s.angle || '?');
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  const kinds = Object.keys(counts).length;
+  const first = scenes[0] && String(scenes[0].angle || '');
+  const problems = [];
+  if (kinds < 3 && scenes.length >= 5) problems.push('机位只覆盖 ' + kinds + ' 类');
+  if (first === 'E') problems.push('第一镜用了侧面');
+  if (first === 'A') problems.push('第一镜用了主观POV');
+  const povs = scenes.filter((s) => String(s.pov || '') === 'first').length;
+  if (scenes.length && povs / scenes.length > 0.4) problems.push('POV 占 ' + Math.round((povs / scenes.length) * 100) + '%');
+  return { text: Object.keys(counts).sort().map((k) => k + '×' + counts[k]).join(' '), problems };
+}
+
+/**
+ * 主角不许被省略：正文写「我/你」在动作里，但 tag 只列了两个女角色 → 画面上主角消失。
+ * 这里按分镜的 participants 确定性补回主角条目（外观从锚点/外貌记忆取）。
+ */
+function ensureProtagonist(plan, storyboard, picks, assets, ctx, log = () => {}) {
+  const personaName = String((ctx && ctx.persona) || '').split(/[：:]/)[0].trim();
+  if (!personaName) return 0;
+  const anchor = asArray(assets && assets.characters).find((a) => String(a.name || a.nameTag || '') === personaName);
+  const memo = asArray(ctx && ctx.charMemory && ctx.charMemory.list).find((m) => String(m.name || '') === personaName);
+  let added = 0;
+  plan.segments.forEach((seg, i) => {
+    const pick = picks.picks[i] || picks.picks[picks.picks.length - 1] || {};
+    const scene = storyboard.scenes.find((s) => s.id === pick.sceneId);
+    if (!scene) return;
+    const participates = asArray(scene.participants).some((p) => String(p.name || '').includes(personaName));
+    if (!participates) return;
+    const already = seg.characters.some((c) => String(c.name || '').includes(personaName));
+    if (already) return;
+    const p = asArray(scene.participants).find((x) => String(x.name || '').includes(personaName)) || {};
+    const base = (anchor && [anchor.nameTag, anchor.hair, anchor.eyes, anchor.body].filter(Boolean).join(', '))
+      || (memo && memo.baseTags) || '1boy, male focus, mature male';
+    seg.characters.push({
+      name: personaName,
+      name_tag: (anchor && (anchor.nameTag || anchor.name_tag)) || '',
+      base: String(base),
+      outfit: String((anchor && anchor.outfit) || (memo && memo.outfit) || ''),
+      action: String(p.action || 'in frame, interacting'),
+      center: null,
+      uc: '',
+      main: false,
+    });
+    added += 1;
+  });
+  if (added) log('补回主角：' + added + ' 张（' + personaName + ' 在正文里参与动作，但 tag 里没列他）', 'warn');
+  return added;
 }
 
 function normalizePlan(json) {
@@ -360,13 +448,18 @@ export async function retagSegment(cfg, messageId, seg, log = () => {}) {
   return out;
 }
 export async function runAgentDraw(options) {
-  const { cfg, messageId, log = () => {}, onProgress = () => {}, dryRun = false } = options;
+  const { cfg, messageId, log = () => {}, onProgress = () => {}, dryRun = false, shouldStop = null } = options;
   const trace = { startedAt: Date.now(), rounds: [] };
+  // 阶段边界检查「用户点了中止」：一个阶段内部是单次 HTTP，掐不断，但下一阶段不再出发。
+  const halt = () => {
+    if (shouldStop && shouldStop()) throw new Error('已中止（用户取消）');
+  };
 
   onProgress('1/6 收集上下文');
   const ctx = await buildSceneContext(cfg, messageId, (m, lvl) => log(m, lvl));
   log('上下文：' + ctx.messages.length + ' 条消息 / ' + ctx.cards.length + ' 张角色卡 / '
     + ctx.worldInfo.entries.length + ' 条世界书 / ' + ctx.lorebook.length + ' 条标签模板');
+  halt();
 
   const paragraphMode = String(cfg.pickMode || 'scenes') === 'paragraphs';
   let storyboard;
@@ -380,12 +473,14 @@ export async function runAgentDraw(options) {
   } else {
     const shotLimit = drawShotLimit(cfg, ctx.targetText);
     onProgress('2/6 分镜拆解（镜头 ≤' + shotLimit + '）');
-    const storyboardPrompt = buildStoryboardPrompt(ctx, null, shotLimit);
+    const storyboardPrompt = buildStoryboardPrompt(ctx, null, shotLimit, Number(cfg.minDrawsPerRun) || 0);
     const storyboardRaw = await callBrain(cfg, 1, storyboardPrompt.system, storyboardPrompt.user, SCHEMAS.storyboard, log);
     storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText, shotLimit, log);
     trace.rounds.push({ stage: 'storyboard', out: storyboard });
     log('分镜：' + storyboard.scenes.map((sc) => (sc.focus ? sc.focus + '@' : '') + sc.title).join(' / ')
       + (storyboard.dropped ? '（丢弃 ' + storyboard.dropped + ' 个不在本段正文中的场景）' : ''));
+    const mix = checkShotMix(storyboard.scenes);
+    log('机位分布：' + mix.text + (mix.problems.length ? '（' + mix.problems.join('；') + '）' : ''), mix.problems.length ? 'warn' : 'info');
 
     // 漏拍检查：分镜模型最常犯的错不是画错，而是漏掉半段动作（于是几个动作挤进一张图）。
     let cover = checkCoverage(ctx.targetText, storyboard.scenes);
@@ -397,33 +492,41 @@ export async function runAgentDraw(options) {
       onProgress('2/6 补拍分镜（漏 ' + cover.missing.length + ' 句）');
       log('补拍：' + cover.missing.slice(0, 3).map((x) => clip(x, 26)).join(' / '), 'warn');
       try {
-        const gapPrompt = buildStoryboardPrompt(ctx, cover.missing, Math.min(shotLimit + 2, Math.max(2, Number(cfg.maxSegments) || 6)));
+        const gapPrompt = buildStoryboardPrompt(ctx, cover.missing, Math.min(shotLimit + 2, Math.max(2, Number(cfg.maxSegments) || 10)), Number(cfg.minDrawsPerRun) || 0);
         const gapRaw = await callBrain(cfg, 1, gapPrompt.system, gapPrompt.user, SCHEMAS.storyboard, log);
         const merged = normalizeStoryboard(gapRaw, ctx.targetText, Math.min(shotLimit + 2, Math.max(2, Number(cfg.maxSegments) || 6)), log);
-        if (merged.scenes.length > storyboard.scenes.length) {
+        // 择优标准是「覆盖到多少句正文」，不是「出了多少个镜头」：
+        // 实测 8 镜 39/106 → 补拍合并成 10 镜反而掉到 21/106，镜头变多但画的东西更少。
+        const mergedCover = checkCoverage(ctx.targetText, merged.scenes);
+        if (mergedCover.covered > cover.covered) {
           storyboard = merged;
-          cover = checkCoverage(ctx.targetText, storyboard.scenes);
+          cover = mergedCover;
           log('补拍后覆盖：' + cover.covered + '/' + cover.total + ' 句 / ' + storyboard.scenes.length + ' 个镜头');
+        } else {
+          log('补拍没提升覆盖（' + mergedCover.covered + ' ≤ ' + cover.covered + ' 句），保留原分镜', 'warn');
         }
       } catch (e) {
         log('补拍失败（忽略）：' + (e && e.message ? e.message : e), 'warn');
       }
     }
 
-    onProgress('3/6 选帧与构图');
+    halt();
+  onProgress('3/6 选帧与构图');
     const framePrompt = buildFramePrompt(cfg, ctx, storyboard);
     const picksRaw = await callBrain(cfg, 2, framePrompt.system, framePrompt.user, SCHEMAS.frame, log);
-    picks = normalizePicks(picksRaw, storyboard.scenes);
+    picks = normalizePicks(picksRaw, storyboard.scenes, cfg);
     trace.rounds.push({ stage: 'frame', out: picks });
     log('选帧：' + picks.picks.map((p) => p.sceneId + '(' + p.aspect + ')').join(', '));
   }
 
+  halt();
   onProgress('4/6 角色外观锚点');
   const assetsPrompt = buildAssetsPrompt(ctx, storyboard, picks);
   const assets = await callBrain(cfg, 3, assetsPrompt.system, assetsPrompt.user, SCHEMAS.assets, log);
   trace.rounds.push({ stage: 'assets', out: assets });
   log('角色锚点：' + asArray(assets?.characters).map((c) => c?.name || c?.nameTag).filter(Boolean).join(' / '));
 
+  halt();
   onProgress('5/6 tag 合成 + 自检');
   let feedback = '';
   let plan = null;
@@ -449,6 +552,9 @@ export async function runAgentDraw(options) {
   }
 
   annotateMain(plan, storyboard, picks);
+  ensureProtagonist(plan, storyboard, picks, assets, ctx, log);
+  // 外观档：把这一轮定下来的发色/体型/服装按聊天存下来，下次同一角色直接沿用，不必每章重猜。
+  await saveCharSheet(cfg, ctx, assets, plan, log);
   trace.plan = plan;
   trace.critic = critic;
 
@@ -488,6 +594,7 @@ export async function runAgentDraw(options) {
   const vlmRounds = cfg.vlmReview ? Math.max(0, Number(cfg.vlmRounds) || 0) : 0;
 
   for (let i = 0; i < targets.length; i++) {
+    halt();
     const label = (i + 1) + '/' + targets.length;
     let seg = toRBQSegment(cfg, targets[i]);
     onProgress('6/6 出图 ' + label + '：' + seg.scene.slice(0, 40));

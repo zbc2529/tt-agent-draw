@@ -9,7 +9,9 @@ export const DEFAULTS = {
   contextMessages: 4, // 前情条数；只有最后一条会被分镜，其余仅作背景
   // 一次规划最多几个「镜头」。镜头 = 一张图 = 一个动作焦点，
   // 所以这个数字是上限而不是目标：实际数量由正文长度与动作数决定（见 pipeline.drawShotLimit）。
-  maxSegments: 6,
+  maxSegments: 10,
+  // 一次跑最少出几张：镜头不够时用立绘/空镜/第二视角补位（prompts.buildStoryboardPrompt 的硬指标）。
+  minDrawsPerRun: 5,
   shotCharsPer: 700, // 每多少字正文期望一个镜头（下限保护，避免长文只画一张）
   autoCoverRetry: true, // 分镜漏拍时自动补一次（把漏掉的句子回喂给分镜模型）
   characterCardChars: 2400,
@@ -40,8 +42,11 @@ export const DEFAULTS = {
   // 'scenes'=先归纳分镜再选帧（默认，画面连贯）；'paragraphs'=照 RBQ 原逻辑按段切、每段一张。
   pickMode: 'scenes',
   drawAllSegments: true,
+  // 重画即替换：同一段再画时先删掉这一段已有的图，避免一段越点越多张。
+  redrawReplaces: true,
   // 一幕一张会跟着正文长度涨到八九张，这里给个硬上限，超了按覆盖句数挑重点。
-  maxDrawsPerRun: 4,
+  // 用户要求：区间 5–10，默认 10（下界由 minDrawsPerRun 保证）。
+  maxDrawsPerRun: 10,
   imagesPerRun: 3,
   insertAtQuote: true, // 卡片插在 sourceQuote 落点之后，而不是一律追加到消息末尾
   aspectPerPick: true, // 每个 pick 的 aspect 决定画幅（横/竖/方），而不是全用 RBQ 的全局预设
@@ -78,7 +83,7 @@ export const DEFAULTS = {
   cfgVersion: 9,
 };
 
-const CFG_VERSION = 9;
+const CFG_VERSION = 10;
 const DEAD_TEXT = ['[enterprise]gemini-4-argon', '[enterprise]gemini-3.1-pro-preview', '[官逆]gemini-4-argon'];
 // 历次默认值（逐字匹配才搬正，避免覆盖用户主动选择）。
 const LEGACY_LLM_PRIMARY = ['[enterprise]gemini-4-argon', 'gemini-4-argon-pg', '[pg]gemini-4-argon'];
@@ -151,6 +156,14 @@ function migrate(cfg) {
     if (Number(cfg.maxSegments) === 3) cfg.maxSegments = DEFAULTS.maxSegments;
     if (cfg.shotCharsPer == null) cfg.shotCharsPer = DEFAULTS.shotCharsPer;
     if (cfg.autoCoverRetry == null) cfg.autoCoverRetry = DEFAULTS.autoCoverRetry;
+  }
+  if (version < 10) {
+    // v10：镜头上限 6 → 10、单次出图上限 4 → 10，并补「最少 5 张」下界与「重画即替换」。
+    // 同样只在值仍是旧默认时才搬正，用户自己改过的不动。
+    if (Number(cfg.maxSegments) === 6) cfg.maxSegments = DEFAULTS.maxSegments;
+    if (Number(cfg.maxDrawsPerRun) === 4) cfg.maxDrawsPerRun = DEFAULTS.maxDrawsPerRun;
+    if (cfg.minDrawsPerRun == null) cfg.minDrawsPerRun = DEFAULTS.minDrawsPerRun;
+    if (cfg.redrawReplaces == null) cfg.redrawReplaces = DEFAULTS.redrawReplaces;
   }
   cfg.cfgVersion = CFG_VERSION;
   // 兜底：按「与历次默认值逐字相同」搬正，而不是靠版本号——版本号一旦被写过就再也回不去，
