@@ -513,3 +513,75 @@ robocopy src\tt-agent-draw TauriTavernData\default-user\extensions\tt-agent-draw
 刷新页面后徽标 `v0.5.0`，`window.__TT_AGENT_DRAW__.state.cfg.engine === 'native'`。
 `cfgVersion` 从 10 迁到 11，新键自动补齐；老用户的 RBQ 配置会被 `adoptNaiSettings()` 抄一份进来自用。
 
+
+---
+
+## 13. 只装这一个扩展就能出图（v0.6.0）
+
+### 13.1 为什么以前离不开 RBQ
+
+旧版有三个隐性依赖：文字通道的 Key 从 RBQ 的 `api.getStore()` 里取、NAI 地址/Key 靠 `adoptNaiSettings()` 从在线 RBQ 抄、画师串是自造的 5 条占位。关掉 RBQ 后 Key 读不到，整轮直接失败。
+
+v0.6.0 把三条都改成「不依赖 RBQ 运行时」：
+
+| 依赖 | 以前 | 现在 |
+| --- | --- | --- |
+| 文字通道 Key | 运行时读 `RBQ.api.getStore().openaiApiKey` | `adoptLlmSettings()` 从 settings.json 的 `st_scene_trigger._smartDrawTriggerSettings.openaiApiKey` 抄进 `cfg.llmApiKey`（持久化，卸掉 RBQ 也在） |
+| 出图 | 走 `RBQ.api.generateSdtImage` | 默认 `engine='native'`，自己 POST `/ai/generate-image`、自己解 zip、自己存 IndexedDB |
+| 画师串 | 自造 5 条 stylePresets | 一键导入 RBQ 的 226 条 `_promptPresets`，独立「画师串」页 |
+
+文字通道的降级链不再隐式试 RBQ：新增 `allowRbqTransport`（默认 false），关掉后链路是「直连 → ST generateRaw」。想用回 RBQ 做文字通道，在「通道」页勾上即可。
+
+实测（把 `window.RBQ` 置为 undefined 模拟卸载）：
+
+- 规划：9 段全出，日志显示「第 4 轮完成（直连）」，并打印「补回主角：6 张」；
+- 出图：`drawPreview` 走 native，11.5s / 1216x832，cacheId `ttad-...`。
+
+### 13.2 画师串整仓搬运（226 条）
+
+数据来自 `RBQ.api.getSettings()._promptPresets`：`{presets:[227], activeId, position, globalPositivePrefix, globalPositiveSuffix, globalNegative}`，每条 `{id,name,positive,negative,positiveSuffix}`。导入时按「positive 与 positiveSuffix 都为空」过滤掉 1 条空条目，剩下 **226 条**。
+
+- 存储：`cfg.artistPresets` 存 JSON 字符串（几万字符，不进 DEFAULTS），`cfg.artistActiveId` 记当前选中；
+- 自动导入：`cfg.autoImportArtist && !presetCount(cfg)` 时 bootstrap 静默导一次；
+- 拼装规则在 `agent/presets.js` 的 `applyArtist()`：`prefix → 画师串 → scene → positiveSuffix → suffix`（`position='append'` 时画师串排 scene 之后），负面上 `artistNegative + preset.negative`；
+- **独立成页**：「画师串」是单独一栏，不进管线页。它只往 scene 前后拼 tag，和分镜/选帧没有耦合，混进管线会让人以为换画师串改了规划逻辑。
+
+### 13.3 A1111 权重必须转成 NAI 语法
+
+226 条里 **199 条**带 `-3::artist collaboration::` / `1.5::namaonpa::` 这种 A1111 数字权重。NAI 不认，会当普通词画进去。
+
+`render.js` 的 `normalizeEmphasis()` 现在：
+
+- `1.5::tags::` → `{{tags}}`，`1.0 < w < 1.3` → `{tags}`；
+- 负数权重（画师串用来压风格）→ `[tags]` / `[[tags]]` / `[[[tags]]]`，层数 = round(|w|)，最多 3；
+- 一个权重组里含逗号（`0.8::wolrero, artist:ronna::`）时**按逗号拆开逐个包**，否则括号跨逗号断掉，NAI 只吃到半截。
+
+并且 `applyArtist()` 之后才做去重：重复的质量词、重复画师名会被 `dedupeTags()` 一并抹掉，上限放宽到 `maxTagBudget + 40`（画师串本身十几个 tag，不放宽会把 scene 尾巴截掉）。
+
+### 13.4 三个画错问题的根因与修法
+
+| 现象 | 根因 | 修法 |
+| --- | --- | --- |
+| 「我插入，画面里没有我」 | `ensureProtagonist` 只在主角不在 tag 里时补条目；角色卡里已经有他时不补解剖词，NAI 就只画对面的人 | 已有条目在第一人称段补 `male focus, muscular male, penis, testicles, male pubic hair, thighs, head out of frame`，action 补 `pov, own hands in frame`，center 补 0.5/0.86 |
+| 「双人口交变成两个人侧视举着一根」 | 首镜规则无条件把第一镜改成 C/third/wide；`use_coords` 在有人缺坐标时整体关掉，两人就并排 | 首镜规则加条件（`SEXUAL_RE` 命中就不改）；`use_coords` 恒为 true，缺坐标按 LAYOUTS 兜底；`layoutFirstPerson()` 把两人压到 B4/D4 左右下角 |
+| 「顺序乱飞」 | `normalizePicks` 只过滤不排序，补位按 `picks.length % scenes.length` 轮转追加 | 按 `sceneIndexOf()` 稳定排序后再截断，补位也按场景顺序 |
+
+另外 `buildNaiPayload()` 会在 `base_caption` 前补「2girls, 1boy」这种人数：NAI v4 靠 base 的人口统计决定画几个人，只给 char_captions 数量时经常少画一个人（就是「只有两个女的」）。
+
+### 13.5 输入框看不见
+
+宿主主题把 `input` 设成 `background: rgb(220,220,210)` 且 `color` 同色，等于白底白字。`style.css` 末尾统一覆盖为本扩展的深色配色（`background:#14161b` / `color:#e9e9ec` / `border:#3b3f48`），含 focus、placeholder、option、checkbox accent-color。
+
+### 13.6 升级到 0.6.0
+
+```powershell
+robocopy src\tt-agent-draw TauriTavernData\default-user\extensions\tt-agent-draw /E
+```
+
+刷新后徽标 `v0.6.0`；`cfgVersion` 从 11 迁到 12（新增 artist*/allowRbqTransport 九项）。首次启动自动导入画师串并写日志「画师串已导入：226 条 · 当前「nai5」· 前置」。
+
+只留本扩展时的运行前提：
+
+1. 「通道」页填好 NAI 地址 + Key（或让 RBQ 在线一次，`adoptNaiSettings()` 会抄过来）；
+2. 「通道」页确认 LLM Base URL / Key（首次会从 `st_scene_trigger` 持久化配置自动抄）；
+3. 出图引擎保持「内建直连 NAI」。

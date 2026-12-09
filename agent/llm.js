@@ -393,15 +393,20 @@ const TRANSPORT_NAMES = new Map([
 
 function transportOrder(cfg) {
   const mode = String(cfg.brainMode || 'auto');
-  if (mode === 'direct') return [callDirect, callRBQ, callST];
-  if (mode === 'st') return [callST, callDirect, callRBQ];
+  const chain = mode === 'st' ? [callST, callDirect, callRBQ] : [callDirect, callRBQ, callST];
   if (mode === 'rbq') return [callRBQ, callDirect, callST];
-  return [callDirect, callRBQ, callST];
+  // 默认不把 RBQ 当兜底：用户要的是「关掉 RBQ 只剩这一个插件也能跑」，
+  // 那就不能有一条只有在 RBQ 在场时才通的路径假装成功。
+  if (cfg.allowRbqTransport === true) return chain;
+  return chain.filter((t) => t !== callRBQ);
 }
 
 export async function callBrain(cfg, stage, system, user, schema, log = () => {}) {
   const trimmedUser = user.length > MAX_USER_CHARS ? user.slice(0, MAX_USER_CHARS) + '\n…（上下文已截断）' : user;
   const transports = transportOrder(cfg);
+  if (cfg.allowRbqTransport !== true && String(cfg.brainMode || 'auto') !== 'rbq') {
+    log('第 ' + stage + ' 轮通道：' + transports.map((t) => TRANSPORT_NAMES.get(t)).join(' → ') + '（未启用 RBQ 通道）');
+  }
   let lastError = null;
   for (const transport of transports) {
     try {

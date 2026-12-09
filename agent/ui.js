@@ -279,6 +279,17 @@ export function mountUI({ state, b, handlers }) {
     return box;
   };
 
+  // 画师串单独一页：它只是「往 scene 前后拼 tag」，和分镜管线没关系，
+  // 放在管线页里会让人以为改了它就跑的是另一套规划逻辑。
+  const artists = () => {
+    const box = el('div', 'ttad-stack');
+    state.presetBox = box;
+    queueMicrotask(() => {
+      try { handlers.renderPresets?.(box); } catch (err) { console.warn('[tt-agent-draw] 画师串页渲染失败', err); }
+    });
+    return box;
+  };
+
   const channel = () => {
     const engineBox = el('div', 'tt-agent-draw-grid');
     engineBox.append(
@@ -349,6 +360,7 @@ export function mountUI({ state, b, handlers }) {
   const ui = createConsole([
     { id: 'overview', title: '概览', icon: '◎', render: overview },
     { id: 'pipeline', title: '管线', icon: '≈', render: pipeline },
+    { id: 'artist', title: '画师串', icon: '✎', render: artists },
     { id: 'channel', title: '通道', icon: '⇄', render: channel },
     { id: 'review', title: '复核·高级', icon: '◍', render: review },
   ]);

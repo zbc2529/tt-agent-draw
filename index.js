@@ -6,8 +6,9 @@ import { loadST, getRBQ, waitForRBQ, waitForHost, sleep } from './agent/env.js';
 import { runAgentDraw, retagSegment as retagOne } from './agent/pipeline.js';
 import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl, clearMessageDraws, parseStyles, styleSegment, drawPreview, imageToDataUrl } from './agent/render.js';
 import { mountUI } from './agent/ui.js';
+import { presetList, presetCount, activePreset, presetSummary, importFromRbq } from './agent/presets.js';
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const LOG_LIMIT = 400;
 const state = {
   busy: false,
@@ -357,6 +358,7 @@ function mountConsole() {
         if (state.logBox) state.logBox.replaceChildren();
       },
       renderStyles: (box) => renderStyleBox(box),
+      renderPresets: (box) => renderPresetBox(box),
     },
   });
   state.uiSetStatus = ui.setStatus;
@@ -425,7 +427,14 @@ function adoptNaiSettings() {
   let src = null;
   try { src = rbq.api.getSettings(); } catch (err) { return false; }
   if (!src) return false;
-  const map = [['naiBaseUrl', 'naiUrl'], ['naiApiKey', 'naiApiKey'], ['naiModel', 'naiModel'], ['naiSizePreset', 'naiSizePreset']];
+  // openaiApiKey 是 RBQ 文字通道的 Key：抄过来，关掉 RBQ 之后分镜/选帧/tag 才不会因为「没 Key」直接断。
+  const map = [
+    ['naiBaseUrl', 'naiUrl'],
+    ['naiApiKey', 'naiApiKey'],
+    ['naiModel', 'naiModel'],
+    ['naiSizePreset', 'naiSizePreset'],
+    ['llmApiKey', 'openaiApiKey'],
+  ];
   const adopted = [];
   for (const [mine, theirs] of map) {
     const value = src[theirs];
@@ -435,8 +444,121 @@ function adoptNaiSettings() {
   }
   if (!adopted.length) return false;
   saveCfg();
-  log('已把 RBQ 的 NAI 配置抄进本扩展（' + adopted.join('/') + '），之后可脱离 RBQ 出图');
+  log('已把 RBQ 的连接配置抄进本扩展（' + adopted.join('/') + '），之后可脱离 RBQ 运行');
   return true;
+}
+
+/**
+ * 把 RBQ smart-draw 的 OpenAI 兼容连接配置抄进本扩展。
+ * 来源是 settings.json 里的 st_scene_trigger._smartDrawTriggerSettings —— 那是**持久化**的，
+ * 所以关掉/卸掉 RBQ 之后这些值仍在。不抄这一步，「只剩一个插件」时文字通道会因为没 Key 全线失败。
+ */
+function adoptLlmSettings() {
+  const cfg = state.cfg;
+  const store = (state.settings && state.settings.st_scene_trigger && state.settings.st_scene_trigger._smartDrawTriggerSettings) || {};
+  const adopted = [];
+  if (!cfg.llmApiKey && store.openaiApiKey) {
+    cfg.llmApiKey = String(store.openaiApiKey);
+    adopted.push('llmApiKey');
+  }
+  if (!cfg.llmBaseUrl && store.openaiBaseUrl) {
+    cfg.llmBaseUrl = String(store.openaiBaseUrl);
+    adopted.push('llmBaseUrl');
+  }
+  if (!adopted.length) return false;
+  saveCfg();
+  log('已把 RBQ smart-draw 的文字通道配置抄进本扩展（' + adopted.join('/') + '），关掉 RBQ 也能跑');
+  return true;
+}
+
+/**
+ * 画师串整仓导入：把 RBQ 的提示词预设（实测 227 条）连同前置/后置/负面一起抄进 cfg。
+ * 抄完就是本地数据，RBQ 卸了也照常生效——这正是「只留一个插件」的前提。
+ */
+function importArtistPresets({ silent = false } = {}) {
+  const bundle = importFromRbq();
+  if (!bundle || !bundle.presets.length) {
+    if (!silent) log('RBQ 里没有可导入的提示词预设（或 RBQ 未加载）', 'warn');
+    return 0;
+  }
+  const cfg = state.cfg;
+  cfg.artistPresets = JSON.stringify(bundle.presets);
+  cfg.artistActiveId = bundle.activeId;
+  cfg.artistPosition = bundle.position;
+  cfg.artistPrefix = bundle.prefix;
+  cfg.artistSuffix = bundle.suffix;
+  cfg.artistNegative = bundle.negative;
+  saveCfg();
+  const cur = activePreset(cfg);
+  log('画师串已导入：' + bundle.presets.length + ' 条 · 当前「' + (cur ? cur.name : '无') + '」· '
+    + (bundle.position === 'append' ? '后置' : '前置'));
+  return bundle.presets.length;
+}
+
+/** 画师串页：选择/导入/全局前后缀，全部落 cfg，出图时由 presets.applyArtist 拼进 scene。 */
+function renderPresetBox(box) {
+  const cfg = state.cfg;
+  box.replaceChildren();
+
+  const head = document.createElement('div');
+  head.className = 'ttad-row-between';
+  const info = document.createElement('span');
+  info.className = 'ttad-label';
+  info.textContent = presetSummary(cfg);
+  const importBtn = document.createElement('button');
+  importBtn.className = 'menu_button';
+  importBtn.type = 'button';
+  importBtn.textContent = '从 RBQ 导入';
+  importBtn.addEventListener('click', () => {
+    if (importArtistPresets()) renderPresetBox(box);
+  });
+  head.append(info, importBtn);
+  box.appendChild(head);
+
+  const enabled = checkbox('artistEnabled', '启用画师串（关掉则只用质量前缀）');
+  box.appendChild(enabled);
+
+  if (!presetCount(cfg)) {
+    box.appendChild(hint('本机还没有画师串。点「从 RBQ 导入」会把 RBQ 的提示词预设整仓抄过来'
+      + '（含每条的正面/负面/后缀，以及全局前置、后置、负面），之后关掉 RBQ 也照常生效。'));
+    return;
+  }
+
+  const list = presetList(cfg);
+  const select = document.createElement('select');
+  for (const p of list) {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = p.name;
+    select.appendChild(opt);
+  }
+  const cur = activePreset(cfg);
+  if (cur) select.value = cur.id;
+  select.addEventListener('change', () => {
+    cfg.artistActiveId = select.value;
+    saveCfg();
+    renderPresetBox(box);
+  });
+  box.appendChild(field('当前画师串（' + list.length + ' 条）', select));
+
+  box.appendChild(selectInput('artistPosition', '拼接位置', [
+    ['prepend', '前置：串在最前（RBQ 默认）'],
+    ['append', '后置：串在场景之后'],
+  ]));
+  box.appendChild(textArea('artistPrefix', '全局前缀（每张图都会加，放最前）', 2));
+  box.appendChild(textArea('artistSuffix', '全局后缀（放最后）', 2));
+  box.appendChild(textArea('artistNegative', '全局负面（并进每段 negative）', 2));
+
+  const preview = document.createElement('textarea');
+  preview.className = 'ttad-preset-preview';
+  preview.readOnly = true;
+  preview.rows = 6;
+  preview.value = cur
+    ? [cur.positive || '(空)', cur.positiveSuffix ? '后缀：' + cur.positiveSuffix : '', cur.negative ? '负面：' + cur.negative : '']
+      .filter(Boolean).join('\n')
+    : '';
+  box.appendChild(hint('当前这条的原始 tag（只读）'));
+  box.appendChild(preview);
 }
 
 async function bootstrap() {
@@ -454,6 +576,7 @@ async function bootstrap() {
   settings[EXT_ID] = Object.assign({}, DEFAULTS, settings[EXT_ID] || {});
   state.cfg = readConfig(settings);
 
+  adoptLlmSettings();
   log('已加载，等待 RBQ 就绪…');
   const rbq = await waitForRBQ(90000);
   if (!rbq) {
@@ -462,6 +585,8 @@ async function bootstrap() {
     log('RBQ 就绪：version ' + (rbq.version || '?') + '，generationContextVersion ' + rbq.api.generationContextVersion);
     adoptNaiSettings();
   }
+  // 画师串只在本地为空时自动抄一次；之后以本地为准（用户可能自己改过前缀/选择）。
+  if (state.cfg.autoImportArtist && !presetCount(state.cfg)) importArtistPresets({ silent: true });
 
   mountConsole();
 

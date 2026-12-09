@@ -4,6 +4,7 @@
 import { getRBQ, loadST } from './env.js';
 import { nativeDraw } from './native.js';
 import { getImage, deleteImage } from './store.js';
+import { applyArtist } from './presets.js';
 
 /** 出图引擎：'native' = 本扩展直连 NAI；'rbq' = 交给 SillyTavern-RBQ-Draw。 */
 export function engineOf(cfg) {
@@ -14,11 +15,24 @@ export function engineOf(cfg) {
 /** NAI ignores A1111-style 1.2::tag:: weights; rewrite them as brace emphasis. */
 export function normalizeEmphasis(text) {
   let s = String(text == null ? '' : text);
-  s = s.replace(/(\d+(?:\.\d+)?)::([^:]+?)::/g, (all, weight, tag) => {
+  // 画师串里大量出现 -3::artist collaboration:: / 1.5::namaonpa:: 这种 A1111 权重，
+  // tag 本身还可能带冒号（artist:ronna），所以这里用 [\s\S]*? 而非 [^:]+?。
+  s = s.replace(/(-?\d+(?:\.\d+)?)::([\s\S]*?)::/g, (all, weight, tag) => {
     const w = Number(weight);
     const body = tag.trim();
     if (!body) return '';
-    return w >= 1.3 ? '{{' + body + '}}' : '{' + body + '}';
+    // NAI 的支持面只有花括号（增强）与方括号（削弱），没有数字权重；
+    // 负数权重（画师串常用来"压掉某画风"）必须转成方括号，否则会被当成普通词画进去。
+    // 一个权重组里可能塞了多个 tag（0.8::wolrero, artist:ronna::），
+    // NAI 仍按逗号切分，所以必须逐个包，否则括号会跨逗号断掉。
+    const parts = body.split(',').map((x) => x.trim()).filter(Boolean);
+    return parts.map((t) => {
+      if (w < 0) {
+        const n = Math.min(3, Math.max(1, Math.round(Math.abs(w))));
+        return '['.repeat(n) + t + ']'.repeat(n);
+      }
+      return w >= 1.3 ? '{{' + t + '}}' : '{' + t + '}';
+    }).join(', ');
   });
   s = s.replace(/::([^:]+?)::/g, (all, tag) => {
     const body = tag.trim();
@@ -267,8 +281,7 @@ export function toRBQSegment(cfg, seg) {
   const rawScene = views ? dropViewTokens(seg.scene) : String(seg.scene || '');
   const source = Array.isArray(seg.characters) ? seg.characters : [];
   const hasPerson = source.length > 0;
-  const scene = dedupeTags(
-    stripQualityBraces(
+  const rawComposed = stripQualityBraces(
       headSafe
         ? [
             cfg.qualityPrefix,
@@ -277,9 +290,13 @@ export function toRBQSegment(cfg, seg) {
             dropTag(views, 'head to toe') + ', zoomed out, from head to toe',
           ].filter(Boolean).join(', ')
         : [cfg.qualityPrefix, views, rawScene, hasPerson ? '' : 'no humans, scenery'].filter(Boolean).join(', '),
-    ),
-    cfg.maxTagBudget,
   );
+  // 画师串整仓来自 RBQ：199/226 条带 A1111 风格「-3::tag:: / 1.5::tag::」权重，
+  // NAI 不认这种语法，会原样当成乱码 token 画进图里。所以先拼装、再由 dedupeTags
+  // 走一遍 normalizeEmphasis（顺带把重复的质量词、重复画师名去掉）。
+  const composed = applyArtist(cfg, rawComposed);
+  const scene = dedupeTags(composed.scene, Number(cfg.maxTagBudget || 60) + 40);
+  const artistNeg = dedupeTags(composed.negative || '', 40);
   const hasMain = source.some((c) => c && c.main === true);
   // 全景镜头关掉 use_coords：char_caption 的坐标框会把每个角色各自"框"成一张胸像，
   // 于是四女同框时头全被裁掉。让 NAI 按整幅构图自己排。
@@ -317,6 +334,7 @@ export function toRBQSegment(cfg, seg) {
       needHeadSafe(seg) ? HEAD_SAFE_NEG : '',
       hasPerson ? '' : 'people, solo, 1girl, 1boy',
       furryGuard,
+      artistNeg,
       cfg.baseNegative,
     ].filter(Boolean).join(', '), 60),
     characters: cfg.applyCharCaptions ? characters : [],

@@ -142,6 +142,26 @@ function checkCoverage(targetText, scenes) {
   const missing = rows.filter((line) => !coveredBy(line, quoted));
   return { missing, total: rows.length, covered: rows.length - missing.length };
 }
+// 剧情性动作：这类段落里「我」是镜头本体，而不是旁观者，
+// 所以不能用「首镜先交代空间」那条规则把它改成第三人称。
+const SEXUAL_RE = /(插入|插进|挺入|进入|抽插|抽送|肏|干她|干你|操|骑乘|跨坐|坐在.{0,4}上|口交|含住|吞吐|深喉|舔|吸吮|乳交|颜射|内射|射精|高潮|后入|交合|性交|交媾|肉棒|阴茎|龟头|阳具|花穴|后穴|肛门|乳房|乳尖|精液|爱液|淫水|penetrat|thrust|blowjob|fellatio|deepthroat|paizuri|creampie|insertion|riding|missionary)/i;
+// 只有「口/手/骑」这种两个人围着一个人的构图才必须第一人称：
+// 第三人称画出来必然是「两个人侧视 + 举着一根悬空的」。
+const ORAL_RE = /(口交|含住|吞吐|深喉|舔|吸吮|乳交|blowjob|fellatio|deepthroat|paizuri|licking)/i;
+const INSERT_RE = /(插入|插进|挺入|进入|抽插|抽送|肏|干|操|骑乘|跨坐|后入|交合|性交|insertion|penetrat|thrust|riding)/i;
+
+/** 选帧没给 pov 时按动作类型推定：口/插入类镜头默认第一人称（用户口径）。 */
+function inferPov(scene, pick) {
+  const text = [pick?.emphasis, scene?.beats, scene?.focus].join(' ');
+  if (ORAL_RE.test(text) || INSERT_RE.test(text)) return 'first';
+  return '';
+}
+
+function sceneIndexOf(scenes, id) {
+  const idx = scenes.findIndex((s) => String(s.id) === String(id));
+  return idx < 0 ? scenes.length : idx;
+}
+
 function normalizeStoryboard(json, targetText, limit, log = () => {}) {
   const haystack = squash(targetText);
   const scenes = sceneList(json, limit, log).map((s, i) => ({
@@ -175,8 +195,11 @@ function normalizeStoryboard(json, targetText, limit, log = () => {}) {
   if (!usable.length) throw new Error('分镜结果为空，模型没有产出可用场景');
   // 首镜禁主观 POV / 禁侧面：这两条模型口头答应、实际照旧（实测第一镜仍是 E）。
   // 只改 angle 等于没改——出图读的是 pov/framing，三样必须一起改，否则开场就糊在半身侧脸上。
+  // 但这条规则是「开场先交代空间」的补丁，不是通用规则：正文只有一段动作、
+  // 高潮镜头排在第一个时，强行改成第三人称全景，画面就变成「两个人侧视在搞，我没有身体」。
   const head = usable[0];
-  if (head && ['A', 'E', 'F'].includes(String(head.angle || ''))) {
+  const headIsSexual = head ? SEXUAL_RE.test([head.beats, head.focus, head.title, head.nudity].join(' ')) : false;
+  if (head && !headIsSexual && ['A', 'E', 'F'].includes(String(head.angle || ''))) {
     log('首镜改写：' + String(head.angle || '?') + ' → C（「' + head.title + '」改成第三人称全景，开场先交代空间）', 'warn');
     head.angle = 'C';
     head.pov = 'third';
@@ -219,7 +242,20 @@ function normalizePicks(json, scenes, cfg) {
       emphasis: target.beats || '',
     });
   }
-  return { picks: picks.slice(0, maxPicks) };
+  // 视角兜底：模型经常不给 pov，走过去只剩空串，出图就按 NAI 自己的手感来。
+  for (const p of picks) {
+    if (p.pov) continue;
+    const scene = scenes.find((s) => String(s.id) === String(p.sceneId));
+    p.pov = inferPov(scene, p);
+  }
+  // 出图顺序 = 正文顺序。以前直接按模型输出顺序画，用户看到「顺序乱飞」
+  // （第一张是最后一段的高潮、最后一张才是开场）。这里按 sourceQuote 在 scenes 里的位置稳定排序，
+  // 同一场景的多机位保持原始相对顺序（Array.prototype.sort 在现代引擎里是稳定排序）。
+  const ordered = picks
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => (sceneIndexOf(scenes, a.p.sceneId) - sceneIndexOf(scenes, b.p.sceneId)) || (a.i - b.i))
+    .map((x) => x.p);
+  return { picks: ordered.slice(0, maxPicks) };
 }
 
 /** 机位分布统计：全特写 / 全是同一个视角时，这里会先报出来，而不是等画歪了才发现。 */
@@ -244,37 +280,123 @@ function checkShotMix(scenes) {
  * 主角不许被省略：正文写「我/你」在动作里，但 tag 只列了两个女角色 → 画面上主角消失。
  * 这里按分镜的 participants 确定性补回主角条目（外观从锚点/外貌记忆取）。
  */
+// 第一人称段里，镜头本体就是主角的身体：NAI 需要一条明确的 cha_caption 才会画出他的躯干，
+// 否则它只画「一根悬空的」。所以这里给的是躯干词，人脸交给 head out of frame（POV 本来也看不到自己的头）。
+const MALE_BODY_TAGS = 'male focus, muscular male, penis, testicles, male pubic hair, thighs';
+const ALIAS_RE = /^(我|你|自己|本人|主角|男主|主人|他|对方)$/;
+
 function ensureProtagonist(plan, storyboard, picks, assets, ctx, log = () => {}) {
-  const personaName = String((ctx && ctx.persona) || '').split(/[：:]/)[0].trim();
-  if (!personaName) return 0;
-  const anchor = asArray(assets && assets.characters).find((a) => String(a.name || a.nameTag || '') === personaName);
-  const memo = asArray(ctx && ctx.charMemory && ctx.charMemory.list).find((m) => String(m.name || '') === personaName);
+  const raw = String((ctx && (ctx.persona || ctx.name1)) || '');
+  const personaName = raw.split(/[：:，,]/)[0].trim();
+  const anchor = personaName
+    ? asArray(assets && assets.characters).find((a) => String(a.name || a.nameTag || '').includes(personaName))
+    : null;
+  const memo = personaName
+    ? asArray(ctx && ctx.charMemory && ctx.charMemory.list).find((m) => String(m.name || '') === personaName)
+    : null;
   let added = 0;
   plan.segments.forEach((seg, i) => {
     const pick = picks.picks[i] || picks.picks[picks.picks.length - 1] || {};
-    const scene = storyboard.scenes.find((s) => s.id === pick.sceneId);
-    if (!scene) return;
-    const participates = asArray(scene.participants).some((p) => String(p.name || '').includes(personaName));
-    if (!participates) return;
-    const already = seg.characters.some((c) => String(c.name || '').includes(personaName));
-    if (already) return;
-    const p = asArray(scene.participants).find((x) => String(x.name || '').includes(personaName)) || {};
-    const base = (anchor && [anchor.nameTag, anchor.hair, anchor.eyes, anchor.body].filter(Boolean).join(', '))
-      || (memo && memo.baseTags) || '1boy, male focus, mature male';
+    const scene = storyboard.scenes.find((s) => String(s.id) === String(pick.sceneId)) || storyboard.scenes[i];
+    const pov = String(pick.pov || seg.pov || (scene && scene.pov) || '').toLowerCase();
+    const firstPerson = pov === 'first' || pov === '第一人称' || pov === '主观';
+    // 以前只看「participants 里有没有 persona 名字」，而正文写的是「我/你/她」，
+    // 名字一个都对不上 → 一张都没补。现在按「这一段是不是他在动」判定：
+    // POV 镜头、剧情性动词、参与者里出现「我/你/他」、或者正文点名他，任一条成立就算他在场。
+    const text = [scene && scene.beats, pick.emphasis, seg.scene, seg.label, seg.quote].filter(Boolean).join(' ');
+    const aliasHit = scene
+      ? asArray(scene.participants).some((x) => ALIAS_RE.test(String(x.name || '').trim()))
+      : false;
+    const named = personaName ? text.includes(personaName) : false;
+    const involvesHim = firstPerson || aliasHit || named || SEXUAL_RE.test(text);
+    if (!involvesHim) return;
+    const existing = seg.characters.find((c) => personaName && String(c.name || '').includes(personaName));
+    if (existing) {
+      // 主角已经在 tag 里时也要补解剖词：角色卡通常只写「黑发/束发/年轻」，
+      // 没有 male focus / penis，NAI 就只画对面的人，画面里「没有我」。
+      if (!firstPerson) return;
+      existing.base = dedupeList([existing.base, MALE_BODY_TAGS, 'head out of frame']);
+      existing.action = dedupeList([existing.action, 'pov, own hands in frame']);
+      existing.center = existing.center || { x: 0.5, y: 0.86 };
+      if (seg.scene && /third-person|第三人称/i.test(seg.scene)) {
+        seg.scene = String(seg.scene).replace(/\bthird-person view\b|第三人称/g, '').replace(/,\s*,/g, ',').replace(/^,\s*|,\s*$/g, '');
+      }
+      added += 1;
+      return;
+    }
+    const anchorBase = anchor ? [anchor.nameTag, anchor.hair, anchor.eyes, anchor.body].filter(Boolean).join(', ') : '';
+    const memoBase = memo ? String(memo.baseTags || '') : '';
+    const extraBase = firstPerson ? MALE_BODY_TAGS + ', head out of frame' : MALE_BODY_TAGS;
+    const action = firstPerson ? 'pov, own hands in frame, holding' : 'in frame, interacting';
     seg.characters.push({
-      name: personaName,
+      name: personaName || '我',
       name_tag: (anchor && (anchor.nameTag || anchor.name_tag)) || '',
-      base: String(base),
-      outfit: String((anchor && anchor.outfit) || (memo && memo.outfit) || ''),
-      action: String(p.action || 'in frame, interacting'),
-      center: null,
+      base: dedupeList([anchorBase, memoBase, extraBase]),
+      outfit: firstPerson ? '' : String((anchor && anchor.outfit) || (memo && memo.outfit) || ''),
+      action,
+      center: firstPerson ? { x: 0.5, y: 0.86 } : null,
       uc: '',
       main: false,
     });
+    // 视角词只由 shotTags 统一给，但段里自己写"第三人称"会与第一人称打架，这里先剥掉。
+    if (firstPerson && seg.scene && /third-person|第三人称/i.test(seg.scene)) {
+      seg.scene = String(seg.scene).replace(/\bthird-person view\b|第三人称/g, '').replace(/,\s*,/g, ',').replace(/^,\s*|,\s*$/g, '');
+    }
     added += 1;
   });
-  if (added) log('补回主角：' + added + ' 张（' + personaName + ' 在正文里参与动作，但 tag 里没列他）', 'warn');
+  if (added) log('补回主角：' + added + ' 张（' + (personaName || '我') + ' 在这一段参与动作，但 tag 里没列他）', 'warn');
   return added;
+}
+
+/** 选帧定的视角要落到段上：tag 模型经常不写 pov，出图就只能吃默认值。 */
+function applyPicksPov(plan, picks) {
+  let n = 0;
+  plan.segments.forEach((seg, i) => {
+    const pick = picks.picks[i];
+    if (!pick) return;
+    if (!seg.pov && pick.pov) { seg.pov = pick.pov; n += 1; }
+    if (!seg.framing && pick.shot) seg.framing = String(pick.shot);
+  });
+  return n;
+}
+
+/** 逗号拼接 + 去重（保留顺序）。 */
+function dedupeList(list) {
+  const seen = new Set();
+  const out = [];
+  for (const chunk of list) {
+    for (const tag of String(chunk || '').split(',')) {
+      const t = tag.trim();
+      if (!t) continue;
+      const key = t.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(t);
+    }
+  }
+  return out.join(', ');
+}
+
+/**
+ * 第一人称口/手镜头：两个人都在镜头外两侧，
+ * 模型给的坐标经常把她们排成"并排站着的侧面像"，于是画面成了两人侧视举着一根。
+ * 这里强制左右下角，各自面对镜头。
+ */
+function layoutFirstPerson(plan, picks) {
+  let fixed = 0;
+  plan.segments.forEach((seg, i) => {
+    const pick = picks.picks[i] || {};
+    const pov = String(pick.pov || seg.pov || '').toLowerCase();
+    if (pov !== 'first' && pov !== '第一人称' && pov !== '主观') return;
+    const women = asArray(seg.characters).filter((c) => !/1boy|male focus/i.test(String(c.base || '')));
+    if (women.length === 2) {
+      women[0].center = 'B4';
+      women[1].center = 'D4';
+      fixed += 1;
+    }
+    if (!seg.framing) seg.framing = 'close-up';
+  });
+  return fixed;
 }
 
 function normalizePlan(json) {
@@ -628,7 +750,11 @@ export async function runAgentDraw(options) {
   plan = await topUpPlan(cfg, ctx, storyboard, picks, assets, plan, log);
   ensureCharacters(plan, storyboard, picks, assets, log);
   annotateMain(plan, storyboard, picks);
+  const povFilled = applyPicksPov(plan, picks);
+  if (povFilled) log('视角落段：' + povFilled + ' 段（选帧给了 pov，tag 没写）');
   ensureProtagonist(plan, storyboard, picks, assets, ctx, log);
+  const laid = layoutFirstPerson(plan, picks);
+  if (laid) log('POV 布局：' + laid + ' 张（双人口/手镜头改成左右两角，避免侧视并排）');
   // 外观档：把这一轮定下来的发色/体型/服装按聊天存下来，下次同一角色直接沿用，不必每章重猜。
   await saveCharSheet(cfg, ctx, assets, plan, log);
   trace.plan = plan;

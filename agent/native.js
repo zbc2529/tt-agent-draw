@@ -92,21 +92,44 @@ async function inflateEntry(zip, entry) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+// 与 render.js 的 normalizeCenters 同一套网格，缺坐标时在这里兜一层。
+const LAYOUTS = {
+  1: [[0.5, 0.5]],
+  2: [[0.3, 0.5], [0.7, 0.5]],
+  3: [[0.24, 0.5], [0.5, 0.5], [0.76, 0.5]],
+  4: [[0.2, 0.45], [0.4, 0.58], [0.6, 0.45], [0.8, 0.58]],
+  5: [[0.15, 0.5], [0.35, 0.54], [0.52, 0.42], [0.68, 0.54], [0.85, 0.5]],
+  6: [[0.2, 0.32], [0.42, 0.36], [0.64, 0.32], [0.86, 0.36], [0.33, 0.72], [0.66, 0.72]],
+};
+
 /** NAI v5 的 caption 结构：base_caption 管场景，char_captions 管人，use_coords 决定用不用坐标。 */
 export function buildNaiPayload(cfg, seg, prompt, conf) {
   const characters = Array.isArray(seg && seg.characters) ? seg.characters : [];
-  const charCaptions = characters
-    .filter((c) => c && c.caption)
-    .map((c) => {
-      const center = c.center && Number.isFinite(Number(c.center.x)) && Number.isFinite(Number(c.center.y))
-        ? { x: Number(c.center.x), y: Number(c.center.y) }
-        : { x: 0.5, y: 0.5 };
-      return { char_caption: String(c.caption), centers: [center] };
-    });
-  const useCoords = charCaptions.length > 0 && characters.every((c) => c && c.center);
+  const withCaption = characters.filter((c) => c && c.caption);
+  // 缺坐标不再「整体关掉 use_coords」：关掉等于把「谁站在哪」交给 NAI 猜，
+  // 两个人就并排、三个就叠在一起（实测就是两个侧面像举着一根）。
+  // 这里按人数补一套互不重叠的默认布局，坐标永远有值。
+  const layout = LAYOUTS[Math.min(6, withCaption.length)] || LAYOUTS[6];
+  const placed = withCaption.map((c) => (c.center && Number.isFinite(Number(c.center.x)) && Number.isFinite(Number(c.center.y))
+    ? { x: Number(c.center.x), y: Number(c.center.y) }
+    : null));
+  const charCaptions = withCaption.map((c, i) => {
+    const center = placed[i] || { x: layout[i % layout.length][0], y: layout[i % layout.length][1] };
+    return { char_caption: String(c.caption), centers: [center] };
+  });
+  const useCoords = charCaptions.length > 0;
+  // 多人镜头必须由 base_caption 出「2girls, 1boy」这种计数：
+  // NAI v4 靠 base 的人口统计决定画几个人，只靠 char_captions 数量它经常会少画一个人
+  // （实测就是「只有两个女的，没有男主」）。
+  const girls = withCaption.filter((c) => /(?:^|,\s*)\d+girl/i.test(String(c.caption))).length;
+  const boys = withCaption.filter((c) => /(?:^|,\s*)\d+boy/i.test(String(c.caption))).length;
+  const counts = withCaption.length > 1
+    ? [girls ? (girls === 1 ? '1girl' : girls + 'girls') : '', boys ? (boys === 1 ? '1boy' : boys + 'boys') : ''].filter(Boolean).join(', ')
+    : '';
+  const baseCaption = counts ? counts + ', ' + String(prompt || '') : String(prompt || '');
   const negative = String((seg && seg.negative) || cfg.baseNegative || '');
   return {
-    input: String(prompt || ''),
+    input: baseCaption,
     model: conf.model,
     action: 'generate',
     parameters: {
@@ -122,7 +145,7 @@ export function buildNaiPayload(cfg, seg, prompt, conf) {
       qualityToggle: true,
       negative_prompt: negative,
       v4_prompt: {
-        caption: { base_caption: String(prompt || ''), char_captions: charCaptions },
+        caption: { base_caption: baseCaption, char_captions: charCaptions },
         use_coords: useCoords,
         use_order: true,
         legacy_uc: false,

@@ -373,3 +373,35 @@
   .ttad-log { max-height: 45dvh; }
   .ttad-status { max-width: 46vw; }
 }
+
+/* 输入控件必须显式上色：宿主主题会把 input 的 background/color 设成同一档浅色，
+   叠在深色控制台上就是「白底白字」（实测 rgb(220,220,210) 底 + 同色字，等于看不见）。 */
+#tt-agent-draw-console input:not([type='checkbox']),
+#tt-agent-draw-console select,
+#tt-agent-draw-console textarea {
+  background: #14161b !important;
+  color: #e9e9ec !important;
+  border: 1px solid #3b3f48 !important;
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 0.9em;
+  font-family: inherit;
+  line-height: 1.35;
+}
+#tt-agent-draw-console input:not([type='checkbox']):focus,
+#tt-agent-draw-console select:focus,
+#tt-agent-draw-console textarea:focus {
+  outline: none;
+  border-color: var(--SmartThemeQuoteColor, #7aa2f7) !important;
+}
+#tt-agent-draw-console input::placeholder,
+#tt-agent-draw-console textarea::placeholder { color: #6e737d !important; }
+#tt-agent-draw-console select option { background: #14161b; color: #e9e9ec; }
+#tt-agent-draw-console input[type='checkbox'] { accent-color: #7aa2f7; }
+.ttad-preset-preview {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}

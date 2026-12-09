@@ -82,6 +82,17 @@ export const DEFAULTS = {
     '电影感|best quality, amazing quality, cinematic lighting, film grain, depth of field, dramatic shadows',
   ].join('\n'),
   styleIndex: 0,
+  // ── 画师串（RBQ「提示词预设」整仓搬运）─────────────────────────────
+  // artistPresets 是 JSON 字符串，来源 RBQ.api.getSettings()._promptPresets.presets，
+  // 每条 {id,name,positive,negative,positiveSuffix}，实测 227 条。
+  artistEnabled: true,
+  artistPresets: '',
+  artistActiveId: '',
+  artistPosition: 'prepend', // 'prepend' = 串在最前（RBQ 默认）；'append' = 串在场景之后
+  artistPrefix: '', // 全局前缀：所有图都会加，放在最前
+  artistSuffix: '', // 全局后缀：放在最后
+  artistNegative: '', // 全局负面：并进这一段 negative
+  autoImportArtist: true, // 首次启动若本地为空、RBQ 在，就自动抄一次（不作任何运行时依赖）
   // 非兽类负面守卫：只在「这一段正文/角色里没有任何兽类线索」时，临时把 animal ears/tail
   // 加进这一段 negative。不做全局负面，否则以后玩狐妖会被一起打死。
   guardNonFurry: true,
@@ -105,10 +116,14 @@ export const DEFAULTS = {
   // 接管 RBQ「开始解析/生成 tag」按钮：点它等于点本扩展的「对最新消息生图」。
   // 关闭后该按钮回到 RBQ 自己的单次 tagger 逻辑。
   interceptTrigger: true,
+  // P2：brainMode=auto 时是否允许隐式走 RBQ 的文字通道。默认关 —— 用户要求
+  // 「关掉 RBQ 只剩下我这个插件也能跑」，那就不能有一条只在 RBQ 在时才成立的路。
+  // 需要时手动开，或把 Key 填进本扩展。
+  allowRbqTransport: false,
   cfgVersion: 9,
 };
 
-const CFG_VERSION = 11;
+const CFG_VERSION = 12;
 const DEAD_TEXT = ['[enterprise]gemini-4-argon', '[enterprise]gemini-3.1-pro-preview', '[官逆]gemini-4-argon'];
 // 历次默认值（逐字匹配才搬正，避免覆盖用户主动选择）。
 const LEGACY_LLM_PRIMARY = ['[enterprise]gemini-4-argon', 'gemini-4-argon-pg', '[pg]gemini-4-argon'];
@@ -197,6 +212,18 @@ function migrate(cfg) {
     if (cfg.naiModel == null) cfg.naiModel = DEFAULTS.naiModel;
     if (cfg.naiSizePreset == null) cfg.naiSizePreset = DEFAULTS.naiSizePreset;
     if (cfg.naiSteps == null) cfg.naiSteps = DEFAULTS.naiSteps;
+  }
+  if (version < 12) {
+    // v12：画师串独立成模块 + 文字通道不再隐式依赖 RBQ。
+    if (cfg.artistEnabled == null) cfg.artistEnabled = DEFAULTS.artistEnabled;
+    if (cfg.artistPresets == null) cfg.artistPresets = '';
+    if (!cfg.artistPosition) cfg.artistPosition = DEFAULTS.artistPosition;
+    if (cfg.artistPrefix == null) cfg.artistPrefix = '';
+    if (cfg.artistSuffix == null) cfg.artistSuffix = '';
+    if (cfg.artistNegative == null) cfg.artistNegative = '';
+    if (cfg.autoImportArtist == null) cfg.autoImportArtist = DEFAULTS.autoImportArtist;
+    // 老配置的 auto 会去试 RBQ 通道；v12 起默认只走直连（Key 仍在时照旧可用）。
+    if (cfg.allowRbqTransport == null) cfg.allowRbqTransport = false;
   }
   cfg.cfgVersion = CFG_VERSION;
   // 兜底：按「与历次默认值逐字相同」搬正，而不是靠版本号——版本号一旦被写过就再也回不去，
