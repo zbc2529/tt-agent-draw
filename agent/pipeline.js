@@ -192,6 +192,100 @@ function paragraphScenes(text, limit) {
   }));
 }
 
+/**
+ * tag 模型经常只给动作、把外观字段留空（base/outfit 空 → 出图人物没发色没衣服，
+ * 看着就像和正文无关）。这里用角色锚点与外貌记忆把空字段补齐，属于确定性兜底。
+ */
+function enrichBases(plan, assets, ctx) {
+  const anchors = new Map();
+  for (const a of asArray(assets && assets.characters)) {
+    const key = String(a.name || a.nameTag || a.name_tag || '');
+    if (key) anchors.set(key, a);
+  }
+  const memory = new Map();
+  for (const m of asArray(ctx && ctx.charMemory && ctx.charMemory.list)) {
+    if (m && m.name) memory.set(String(m.name), m);
+  }
+  let filled = 0;
+  for (const seg of plan.segments) {
+    for (const c of seg.characters) {
+      const a = anchors.get(String(c.name || '')) || anchors.get(String(c.name_tag || '')) || null;
+      const m = memory.get(String(c.name || '')) || null;
+      if (!c.base) {
+        // 锚点表的字段是 hair/eyes/body/accessories/signatureTags，不是 base；
+        // 直接按顺序拼成 NAI 吃的 base，缺哪段就跳过哪段。
+        const parts = a ? [a.nameTag, a.hair, a.eyes, a.body, a.accessories].filter(Boolean) : [];
+        const base = parts.length ? parts.join(', ') : ((m && m.baseTags) || '');
+        if (base) { c.base = String(base); filled += 1; }
+      }
+      if (!c.outfit) {
+        const outfit = (a && a.outfit) || (m && m.outfit) || '';
+        if (outfit) c.outfit = String(outfit);
+      }
+      if (!c.name_tag && a && (a.nameTag || a.name_tag)) c.name_tag = String(a.nameTag || a.name_tag);
+    }
+  }
+  return filled;
+}
+/**
+ * 单段重写：卡片上的「重画」走这里。
+ * 复用第 5 段 tag 合成的 prompt，只喂这一张卡所在的那段正文 + 角色锚点，
+ * 于是画面会跟着正文重新判断，而不是把上一轮的 prompt 再画一遍。
+ */
+export async function retagSegment(cfg, messageId, seg, log = () => {}) {
+  if (!seg) return null;
+  const ctx = await buildSceneContext(cfg, messageId, (m) => log(m));
+  const full = String(ctx.targetText || '');
+  const needle = squash(seg.quote || '');
+  let paragraph = '';
+  if (needle) {
+    // 按空行/换行切段，找包含 quote 的那一段（quote 可能只是段落的一小截）
+    const blocks = full.split(/\n+/).map((x) => x.trim()).filter(Boolean);
+    paragraph = blocks.find((b) => squash(b).includes(needle)) || '';
+    if (!paragraph) {
+      const at = squash(full).indexOf(needle);
+      if (at >= 0) paragraph = full.slice(Math.max(0, at - 120), at + needle.length + 120);
+    }
+  }
+  if (!paragraph) paragraph = full.slice(-800);
+  const chars = Array.isArray(seg.characters) ? seg.characters : [];
+  const one = {
+    id: 'redo1',
+    title: String(seg.label || '重画'),
+    beats: paragraph.slice(0, 420),
+    participants: chars.map((c) => ({ name: c.name, role: '主角', focus: true })),
+    environment: '',
+    mood: '',
+    shot: '',
+    sourceQuote: paragraph.slice(0, 40),
+  };
+  const storyboard = { scenes: [one] };
+  const picks = { picks: [{ sceneId: 'redo1', emphasis: String(seg.label || ''), aspect: String(seg.aspect || 'landscape') }] };
+  const assets = { characters: chars.map((c) => ({ name: c.name, name_tag: c.name_tag || '', base: c.base || '' })) };
+  const tagPrompt = buildTagPrompt(cfg, ctx, storyboard, picks, assets, '');
+  const plan = normalizePlan(await callBrain(cfg, 4, tagPrompt.system, tagPrompt.user, SCHEMAS.segment, log));
+  enrichBases(plan, assets, ctx);
+  const fresh = plan.segments[0];
+  if (!fresh) return null;
+  // 单段重写常丢掉外观字段（模型只回名字 + 动作）：用原卡的角色资料补齐，
+  // 否则重画出来的人物没发色没服装，看起来就像和文段无关。
+  const byName = new Map(chars.map((c) => [String(c.name || ''), c]));
+  fresh.characters = (fresh.characters || []).map((c) => {
+    const old = byName.get(String(c.name || ''));
+    if (!old) return c;
+    return {
+      ...c,
+      base: c.base || old.base || '',
+      outfit: c.outfit || old.outfit || '',
+      action: c.action || old.action || '',
+      uc: c.uc || old.uc || '',
+      center: c.center || old.center || undefined,
+    };
+  });
+  const out = toRBQSegment(cfg, { ...fresh, quote: one.sourceQuote, aspect: picks.picks[0].aspect });
+  log('单段重写：' + out.scene.slice(0, 60) + (out.characters.length ? ' / ' + out.characters.map((c) => c.name).join(', ') : ' / 无角色'));
+  return out;
+}
 export async function runAgentDraw(options) {
   const { cfg, messageId, log = () => {}, onProgress = () => {}, dryRun = false } = options;
   const trace = { startedAt: Date.now(), rounds: [] };
@@ -241,6 +335,8 @@ export async function runAgentDraw(options) {
   for (let round = 0; round <= maxRounds; round++) {
     const tagPrompt = buildTagPrompt(cfg, ctx, storyboard, picks, assets, feedback);
     plan = normalizePlan(await callBrain(cfg, 4, tagPrompt.system, tagPrompt.user, SCHEMAS.segment, log));
+    const filled = enrichBases(plan, assets, ctx);
+    if (filled) log('补齐外观：' + filled + ' 个角色（tag 模型漏了 base，用锚点/记忆填）');
     trace.rounds.push({ stage: 'tags', round, out: plan });
 
     if (round === maxRounds) break;

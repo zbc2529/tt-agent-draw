@@ -3,8 +3,8 @@
 
 import { EXT_ID, DEFAULTS, readConfig } from './agent/config.js';
 import { loadST, getRBQ, waitForRBQ, waitForHost, sleep } from './agent/env.js';
-import { runAgentDraw } from './agent/pipeline.js';
-import { toRBQSegment, drawSegment, renderCard, replayCards } from './agent/render.js';
+import { runAgentDraw, retagSegment as retagOne } from './agent/pipeline.js';
+import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl } from './agent/render.js';
 
 const LOG_LIMIT = 400;
 const state = {
@@ -39,6 +39,10 @@ function log(message, level = 'info') {
   }
   return line;
 }
+
+// 卡片上的「重画」需要按该段正文重写 tag：render.js 与 pipeline.js 互相 import 会成环，
+// 所以在这里把实现注入过去（只此一处，别在 render.js 里再 import pipeline）。
+setRetagImpl((cfg, messageId, seg, cb) => retagOne(cfg, messageId, seg, (m) => { log(m); if (cb) cb(m); }));
 
 function setStatus(text) {
   if (state.statusEl) state.statusEl.textContent = text;
@@ -446,7 +450,7 @@ async function bootstrap() {
   setTimeout(() => {
     replayAll().catch((err) => console.warn('[tt-agent-draw] 首屏重放失败', err));
   }, 2500);
-  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.2' };
+  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.4' };
   log('初始化完成');
 }
 

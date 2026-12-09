@@ -186,6 +186,10 @@ export function toRBQSegment(cfg, seg) {
     return {
       name: String(c.name || c.name_tag || 'Character'),
       _rawName: String(c.name || ''),
+      name_tag: String(c.name_tag || ''),
+      // 保留原始分项，重画/单段重写要靠它复原人物外观，不能只有拼好的 caption。
+      base: String(c.base || ''),
+      outfit: String(c.outfit || ''),
       caption,
       uc: c.uc ? dedupeTags(c.uc, 40) : cfg.charUcDefault,
       center: centers[index] || { x: 0.5, y: 0.5 },
@@ -252,6 +256,24 @@ async function applyAspect(api, aspect) {
   };
 }
 
+/** 重画替换了卡片：旧 cacheId 的记录必须一起删，否则刷新后同一段会冒出两张卡。 */
+export async function dropImageRecord(cfg, messageId, cacheId) {
+  if (!cacheId || !Number.isInteger(messageId)) return false;
+  const { ext } = await loadST();
+  const ctx = ext.getContext();
+  const message = ctx && ctx.chat ? ctx.chat[messageId] : null;
+  if (!message || !message.extra) return false;
+  const list = Array.isArray(message.extra.rbq_images) ? message.extra.rbq_images : [];
+  const next = list.filter((r) => !r || String(r.cacheId) !== String(cacheId));
+  if (next.length === list.length) return false;
+  message.extra.rbq_images = next;
+  if (message.extra.rbq_image && String(message.extra.rbq_image.cacheId) === String(cacheId)) {
+    message.extra.rbq_image = next.length ? next[next.length - 1] : null;
+  }
+  try { if (typeof ctx.saveChat === 'function') await ctx.saveChat(); } catch (err) { console.warn('[tt-agent-draw] 删除旧记录后保存失败', err); }
+  return true;
+}
+
 export async function drawSegment(cfg, messageId, seg, onProgress = () => {}) {
   const rbq = getRBQ();
   const api = rbq && rbq.api;
@@ -291,6 +313,40 @@ export async function drawSegment(cfg, messageId, seg, onProgress = () => {}) {
  * RBQ 只把图片字节写进 IndexedDB，消息元数据里的 rbq_images 需要我们自己补。
  * 缺了它：刷新后卡片消失（DOM 被重建），重放按钮也扫不到记录。
  */
+function slimSeg(seg) {
+  if (!seg) return null;
+  return {
+    label: String(seg.label || ''),
+    scene: String(seg.scene || ''),
+    negative: String(seg.negative || ''),
+    quote: String(seg.quote || ''),
+    aspect: String(seg.aspect || 'landscape'),
+    characters: (Array.isArray(seg.characters) ? seg.characters : []).map((c) => ({
+      name: String(c.name || ''),
+      name_tag: String(c.name_tag || ''),
+      // 老记录里 characters 只有拼好的 caption，没有分项；用它兜底，否则重画会丢人。
+      base: String(c.base || c.caption || ''),
+      outfit: String(c.outfit || ''),
+      action: String(c.action || ''),
+      uc: String(c.uc || ''),
+      center: c.center || null,
+    })),
+  };
+}
+
+function reviveSeg(result) {
+  const raw = result && (result.ttSeg || (result.extra && result.extra.ttSeg));
+  if (!raw) return null;
+  try {
+    const seg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!seg || !seg.scene) return null;
+    seg.characters = Array.isArray(seg.characters) ? seg.characters : [];
+    return seg;
+  } catch (err) {
+    return null;
+  }
+}
+
 export async function persistImageRecord(cfg, messageId, seg, result) {
   if (!Number.isInteger(messageId) || !result || !result.cacheId) return null;
   const { ext } = await loadST();
@@ -333,6 +389,8 @@ export async function persistImageRecord(cfg, messageId, seg, result) {
     ttLabel: String((seg && seg.label) || ''),
     ttDurationMs: Number((result && (result.durationMs || result.ttDurationMs)) || 0) || 0,
     ttSeed: Number((result && result.seed) || 0) || 0,
+    // 重放出来的卡只有记录没有段对象；不存 seg，重画时会退化成「只有背景、没有角色」的图。
+    ttSeg: JSON.stringify(slimSeg(seg)),
   };
 
   const list = Array.isArray(message.extra.rbq_images) ? message.extra.rbq_images : [];
@@ -520,13 +578,23 @@ function insertBySimilarity(container, wrapper, needle) {
 // 每张卡的段数据留在这里，重画时需要（DOM dataset 存不下对象）。
 const cardState = new Map();
 
+// pipeline.js 已经 import 本文件，直接互相 import 会成环；由 index.js 在启动时注入。
+let retagImpl = null;
+export function setRetagImpl(fn) { retagImpl = typeof fn === 'function' ? fn : null; }
+async function retagSegment(cfg, messageId, seg, log) {
+  if (!retagImpl) throw new Error('重写 tag 未就绪（扩展还没完成初始化）');
+  return retagImpl(cfg, messageId, seg, log);
+}
+
 /**
  * 给卡片挂操作条。RBQ 自带的按钮我们一直是隐藏的（它走的是它自己的 tagger），
  * 所以"重画"必须由我们自己提供：同一段、同一条 prompt、只换种子重出。
  */
 function attachCardActions(cfg, messageId, seg, wrapper, result) {
   if (wrapper.querySelector('.tt-agent-draw-actions')) return;
-  // 重放出来的卡没有段对象，用记录里的 prompt 兜底：重画只会换种子，不会丢主体。
+  // 重放/刷新后 DOM 是重建的，卡片没有段对象。先解记录里的 ttSeg（含角色 caption），
+  // 解不出来才退回「只有 scene 的裸段」——那种段重画出来只有背景，用户会以为和文段无关。
+  if (!seg || !(seg.characters || []).length) seg = reviveSeg(result) || seg;
   if (!seg && result && result.prompt) {
     seg = { scene: String(result.prompt), negative: '', characters: [], label: '', quote: '', aspect: 'landscape' };
   }
@@ -539,21 +607,33 @@ function attachCardActions(cfg, messageId, seg, wrapper, result) {
   again.type = 'button';
   again.className = 'tt-agent-draw-btn tt-agent-draw-redraw';
   again.textContent = '🔄 重画';
-  again.title = '同一段重新出图（换随机种子）';
+  again.title = '按这张卡所在的那段正文重写 tag 再出图（按住 Shift 只换随机种子）';
   again.addEventListener('click', async (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
     if (again.disabled) return;
     again.disabled = true;
     const label = again.textContent;
-    again.textContent = '⏳ 重画中';
+    const reseedOnly = ev.shiftKey;
+    again.textContent = reseedOnly ? '⏳ 换种子' : '⏳ 重写 tag';
     try {
-      const out = await drawSegment(cfg, messageId, seg, () => {});
+      let target = seg;
+      if (!reseedOnly) {
+        // 关键：重画跟着正文走。用这张卡的 quote 反查原文，重新跑第 5 段 tag 合成，
+        // 而不是复用上一轮的 prompt（复用等于把旧错误再画一遍）。
+        const fresh = await retagSegment(cfg, messageId, seg, (m) => console.log('[tt-agent-draw] ' + m));
+        if (fresh && fresh.scene) target = fresh;
+      }
+      const replaced = String(wrapper.dataset.ttCacheId || '');
+      const out = await drawSegment(cfg, messageId, target, () => {});
+      if (replaced && out.cacheId && replaced !== String(out.cacheId)) {
+        await dropImageRecord(cfg, messageId, replaced);
+      }
       const url = await resolveImageUrl(getRBQ()?.api, out);
       if (url) {
         fillCardManually(wrapper, url);
         wrapper.dataset.ttCacheId = String(out.cacheId || '');
-        cardState.set(wrapper.dataset.ttCardId, { messageId, seg, cacheId: out.cacheId });
+        cardState.set(wrapper.dataset.ttCardId, { messageId, seg: target, cacheId: out.cacheId });
         const stamp = wrapper.querySelector('.tt-agent-draw-meta');
         if (stamp) stamp.textContent = 'seed ' + (out.seed || '-') + ' · ' + Math.round(out.durationMs || 0) + 'ms';
       }
