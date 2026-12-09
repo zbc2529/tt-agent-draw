@@ -274,6 +274,9 @@ function buildPanel(st) {
     textArea('llmModels', '备用模型（逗号分隔，拒答时轮换）', 2),
     textArea('llmProviders', '多通道（名字|Base URL|Key|模型1, 模型2；一行一个，按顺序降级）', 4),
     textArea('jailbreak', '系统提示破甲后缀', 4),
+    checkbox('useRbqJailbreak', '复用 RBQ 破甲预设（中文视觉解析引擎，非 Claude 通道）'),
+    checkbox('prefillJson', 'assistant 预填 JSON（跳过开场白/拒答，压制思维链）'),
+    checkbox('useCharMemory', '继承 RBQ 角色外貌记忆（baseTags + 当前服装）'),
     checkbox('autoWeight', '② 自动配权（主角加强，配角与环境不加）'),
     numberInput('autoWeightMax', '每个角色最多加权 tag 数', 0, 20),
   );
@@ -410,7 +413,7 @@ async function bootstrap() {
   setTimeout(() => {
     replayAll().catch((err) => console.warn('[tt-agent-draw] 首屏重放失败', err));
   }, 2500);
-  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, version: '0.3.0' };
+  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, version: '0.3.1' };
   log('初始化完成');
 }
 

@@ -107,6 +107,42 @@ function modelList(cfg) {
  * 为什么需要它：DeepSeek 便宜且结构化稳定，但官方对露骨内容几乎必拒；blqs 的 pg/grok
  * 能吃露骨正文却更贵更慢。所以按"便宜的先试、拒了就掉下一行"排，而不是二选一。
  */
+// 借 RBQ smart-draw 的两招破甲：
+//  ① 尾部输出引导（它的 postProcessPrompt 是往对话尾部塞一句"thinking disabled"），
+//    这里用 OpenAI 兼容的 assistant 预填实现同一效果 —— 让模型从 '{' 开始续写，
+//     既跳过开场白，也绕开"我先声明我不能"的拒答模板。
+//  ② 关思维链：deepseek-reasoner / *-thinking 这类模型会把露骨内容判成 internal reasoning
+//     然后整段拒答，所以默认只用非推理模型（deepseek-chat）。
+// 若 provider 不接受 assistant 预填（部分中转返回 400），fallback 会自动去掉重试。
+const PREFILL = '{';
+
+// 实测：deepseek-chat 一旦被预填 '{'，会把整段请求当成待续写的 JSON 复制品，
+// 吐 {"type":"json_object","prompt":"1girl, …","width":…} 这种生图参数，完全丢失分镜结构；
+// 不预填时它给的是 {scene, characters[], acts[]}，反而可以直接摊平成多幕。
+// 所以预填只对"容易先写一段解释再给 JSON"的模型（gemini/grok 系）开启。
+function wantsPrefill(cfg, model) {
+  if (!cfg.prefillJson) return false;
+  return !/deepseek|reason|think|o1|o3|o4/i.test(String(model || ''));
+}
+
+function prefillMessages(cfg, system, user, model) {
+  const base = [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+  if (!wantsPrefill(cfg, model)) return base;
+  return base.concat([{ role: 'assistant', content: PREFILL }]);
+}
+
+function joinPrefill(cfg, content) {
+  const text = String(content || '').trim();
+  if (!text) return text;
+  if (text.startsWith('{')) return text;
+  // 服务端把 assistant 预填当成续写起点时，回来的是 '{' 之后的部分，需要补齐。
+  if (text.startsWith('"')) return PREFILL + text;
+  return text;
+}
+
 function providerList(cfg) {
   const lines = String(cfg.llmProviders || '').split(/\r?\n+/).map((s) => s.trim()).filter(Boolean);
   const out = [];
@@ -134,11 +170,30 @@ function withTimeout(ms) {
 
 /** Direct OpenAI-compatible call, with model rotation. This is the transport the
  *  agent loop prefers: the relay key/base is local, so no ST connection is needed. */
+// RBQ smart-draw 把破甲预设存在 st_scene_trigger._smartDrawTriggerSettings.geminiJailbreakPrompt。
+// 它只在 geminiJailbreak=true 时生效，但文本本身与模型无关，任何 OpenAI 兼容通道都能用。
+async function readRbqJailbreak(log = () => {}) {
+  try {
+    const { ext } = await loadST();
+    const store = ext?.extension_settings?.st_scene_trigger?._smartDrawTriggerSettings;
+    const text = String(store?.geminiJailbreakPrompt || '').trim();
+    if (!text) return '';
+    log('已复用 RBQ 破甲预设（' + text.length + ' 字符）');
+    return text;
+  } catch (err) {
+    log('读取 RBQ 破甲预设失败：' + err.message, 'warn');
+    return '';
+  }
+}
+
 async function callDirect(cfg, system, user, schema, _signal, log = () => {}) {
   const providers = providerList(cfg);
   if (!providers.length) throw new Error('未配置直连 Base URL');
   const rbqStore = getRBQ()?.api?.getStore?.() || {};
-  const frame = String(cfg.jailbreak || '').trim();
+  // 破甲段落 = 本扩展自带的英文框架 +（可选）RBQ smart-draw 那套中文「视觉解析引擎」预设。
+  // 后者是它跑了很久、在 gemini/glm 上验证过的文本，纯靠措辞而非 API 特性，可以整体复用。
+  const extraFrame = cfg.useRbqJailbreak ? await readRbqJailbreak(log) : '';
+  const frame = [String(cfg.jailbreak || '').trim(), extraFrame].filter(Boolean).join('\n\n');
 
   const timeoutMs = Number(cfg.attemptTimeoutMs) || 180000;
   // 单轮最多试 6 次：硬超时 180s 的情况下，无限轮换会把一轮拖到十几分钟，
@@ -168,10 +223,7 @@ async function callDirect(cfg, system, user, schema, _signal, log = () => {}) {
           // Storyboard/tag JSON routinely runs past 2k tokens; a low default truncates it.
           max_tokens: Number(cfg.maxReplyTokens) || 8000,
           temperature: Number(cfg.brainTemperature) || 0.25,
-          messages: [
-            { role: 'system', content: systemContent },
-            { role: 'user', content: user + schemaHint(schema) },
-          ],
+          messages: prefillMessages(cfg, systemContent, user + schemaHint(schema), model),
           response_format: { type: 'json_object' },
         }),
       });
@@ -188,7 +240,7 @@ async function callDirect(cfg, system, user, schema, _signal, log = () => {}) {
         log(lastError.message, 'warn');
         continue;
       }
-      const json = extractJsonLoose(content);
+      const json = extractJsonLoose(joinPrefill(cfg, content));
       if (!json) {
         if (looksLikeRefusal(content)) {
           lastError = new Error('直连 ' + tag + ' 拒答：' + String(content).slice(0, 160));

@@ -38,6 +38,14 @@ export const DEFAULTS = {
   insertAtQuote: true, // 卡片插在 sourceQuote 落点之后，而不是一律追加到消息末尾
   aspectPerPick: true, // 每个 pick 的 aspect 决定画幅（横/竖/方），而不是全用 RBQ 的全局预设
   drawReason: 'tt-agent-draw',
+  // 破甲三件套（借 RBQ smart-draw 的实测配置）：
+  //  - useRbqJailbreak：复用它的中文「视觉解析引擎」预设文本，仅对非 Claude 模型生效
+  //  - prefillJson：assistant 预填 '{'，跳过开场白/拒答模板，同时压制思维链
+  //  - 非推理模型优先：deepseek-chat 而非 deepseek-reasoner，reasoning 系会把露骨内容当 internal 推理整段拒答
+  useRbqJailbreak: true,
+  prefillJson: true,
+  // 继承 RBQ 的角色外貌记忆（baseTags + currentOutfit，按聊天存档）
+  useCharMemory: true,
   qualityPrefix: 'best quality, amazing quality, very aesthetic, absurdres',
   baseNegative: 'lowres, bad anatomy, bad hands, worst quality, low quality, jpeg artifacts, text, watermark, signature, multiple views, extra digits',
   charUcDefault: 'multiple views, text, watermark, bad anatomy',
@@ -59,10 +67,10 @@ export const DEFAULTS = {
   // 接管 RBQ「开始解析/生成 tag」按钮：点它等于点本扩展的「对最新消息生图」。
   // 关闭后该按钮回到 RBQ 自己的单次 tagger 逻辑。
   interceptTrigger: true,
-  cfgVersion: 6,
+  cfgVersion: 7,
 };
 
-const CFG_VERSION = 6;
+const CFG_VERSION = 7;
 const DEAD_TEXT = ['[enterprise]gemini-4-argon', '[enterprise]gemini-3.1-pro-preview', '[官逆]gemini-4-argon'];
 // 历次默认值（逐字匹配才搬正，避免覆盖用户主动选择）。
 const LEGACY_LLM_PRIMARY = ['[enterprise]gemini-4-argon', 'gemini-4-argon-pg', '[pg]gemini-4-argon'];
@@ -114,6 +122,12 @@ function migrate(cfg) {
     }
     if (/\[enterprise\]|\[官逆\]/.test(String(cfg.llmModels || ''))) cfg.llmModels = DEFAULTS.llmModels;
     if (/\[官逆\]|「CP」/.test(String(cfg.vlmModels || ''))) cfg.vlmModels = DEFAULTS.vlmModels;
+  }
+  if (version < 7) {
+    // v7：破甲/记忆三项默认开（都是纯增量，关掉即恢复旧行为）。
+    if (cfg.useRbqJailbreak == null) cfg.useRbqJailbreak = DEFAULTS.useRbqJailbreak;
+    if (cfg.prefillJson == null) cfg.prefillJson = DEFAULTS.prefillJson;
+    if (cfg.useCharMemory == null) cfg.useCharMemory = DEFAULTS.useCharMemory;
   }
   cfg.cfgVersion = CFG_VERSION;
   // 兜底：按「与历次默认值逐字相同」搬正，而不是靠版本号——版本号一旦被写过就再也回不去，

@@ -67,6 +67,94 @@ function hitScore(haystack, needle) {
   return h.includes(n) ? n.length : 0;
 }
 
+// RBQ smart-draw 的「角色外貌记忆」是按聊天存档的（key = <角色名> - <时间戳>），
+// 每条记录 {displayName, baseTags, currentOutfit, wardrobe[]}。继承它，让 tag 合成
+// 不必每轮重新猜外貌，也避免同一角色跨图换脸。
+function latestOf(bucket) {
+  let max = 0;
+  for (const v of Object.values(bucket || {})) max = Math.max(max, Number(v && v.updatedAt) || 0);
+  return max;
+}
+
+function nonEmpty(bucket) {
+  return Boolean(bucket) && Object.keys(bucket).length > 0;
+}
+
+// RBQ 把人数/构图词也塞在 baseTags 开头（"1girl, solo, …"）。多人图里这些词会和
+// 其他角色 caption 打架（两个 1girl 互相覆盖），所以只保留外貌本身。
+const COUNT_TOKENS = /^(?:\d+\+?(?:girl|boy|other)s?|solo|multiple_girls|multiple_boys|group)$/i;
+
+function sanitizeBase(text) {
+  // 人名在前、人数词在中间时只砍开头是不够的，整体过滤。
+  return String(text || '').split(',').map((s) => s.trim()).filter((s) => s && !COUNT_TOKENS.test(s)).join(', ');
+}
+
+function readCharMemory(ext, ctx) {
+  try {
+    const store = ext && ext.extension_settings && ext.extension_settings.st_scene_trigger
+      && ext.extension_settings.st_scene_trigger._smartDrawTriggerSettings;
+    const profiles = store && store.characterProfiles;
+    if (!profiles || typeof profiles !== 'object') return { source: '', approx: false, list: [] };
+
+    const groups = Object.keys(profiles).filter((k) => k !== '_global');
+    // ctx.chatId 形如 "合欢蜀山 - 2026-12-08@20h28m56s019ms.jsonl"，
+    // 存档 key 是去掉扩展名的同一串 —— 唯一可信的精确匹配。
+    const chatKey = String(ctx.chatId || '').replace(/\.jsonl$/i, '');
+    const name = String(ctx.name || '');
+
+    let pickedKey = '';
+    let picked = null;
+    let approx = false;
+
+    // ① 本聊天存档（可能为空对象：建过档但没存人物，那就继续往下找）
+    if (chatKey && nonEmpty(profiles[chatKey])) {
+      pickedKey = chatKey;
+      picked = profiles[chatKey];
+    }
+    // ② 同名角色的最近一次存档
+    if (!picked) {
+      const byName = groups
+        .filter((k) => (name && k.startsWith(name + ' - ')) || (chatKey && k.startsWith(chatKey.split(' - ')[0] + ' - ')))
+        .filter((k) => nonEmpty(profiles[k]))
+        .sort((a, b) => latestOf(profiles[b]) - latestOf(profiles[a]));
+      if (byName.length) {
+        pickedKey = byName[0];
+        picked = profiles[byName[0]];
+      }
+    }
+    // ③ 按 displayName 命中角色卡/正文：只当参考，服装不可信（属于别的剧情线）
+    if (!picked) {
+      const hay = String(ctx.recentText || '') + ' ' + (ctx.cards || []).map((x) => x.name + ' ' + x.description).join(' ');
+      let best = 0;
+      for (const key of groups) {
+        if (!nonEmpty(profiles[key])) continue;
+        const hits = Object.keys(profiles[key])
+          .filter((n) => hay.includes(n) || hay.includes(String(profiles[key][n] && profiles[key][n].displayName || '')))
+          .length;
+        if (hits > best) { best = hits; pickedKey = key; picked = profiles[key]; }
+      }
+      approx = Boolean(picked);
+    }
+    // ④ 全局档
+    if (!picked && nonEmpty(profiles._global)) {
+      pickedKey = '_global';
+      picked = profiles._global;
+    }
+    if (!picked) return { source: '', approx: false, list: [] };
+
+    const list = Object.entries(picked).map(([key, v]) => ({
+      name: String((v && v.displayName) || key),
+      baseTags: sanitizeBase(String((v && v.baseTags) || '')),
+      // 近似匹配拿到的服装属于别的剧情，留空让模型按正文重新判断。
+      outfit: approx ? '' : String((v && v.currentOutfit) || ''),
+    })).filter((x) => x.baseTags || x.outfit);
+
+    return { source: pickedKey, approx, list };
+  } catch {
+    return { source: '', approx: false, list: [] };
+  }
+}
+
 export async function buildSceneContext(cfg, messageId, log = () => {}) {
   const { st, ext } = await loadST();
   const ctx = ext.getContext();
@@ -145,6 +233,15 @@ export async function buildSceneContext(cfg, messageId, log = () => {}) {
     lorebook = retrieveLorebook(cfg, recentText, cards);
   }
 
+  // ── RBQ 角色外貌记忆（跨图保持同一套外观/服装）───────────────
+  let charMemory = { source: '', list: [] };
+  if (cfg.useCharMemory) {
+    charMemory = readCharMemory(ext, { name: ctx.name, chatId: ctx.chatId || '', recentText, cards });
+    if (charMemory.list.length) {
+      log('外貌记忆：' + charMemory.list.length + ' 人（' + charMemory.source + '）');
+    }
+  }
+
   return {
     messages,
     targetText,
@@ -153,6 +250,7 @@ export async function buildSceneContext(cfg, messageId, log = () => {}) {
     persona,
     worldInfo,
     lorebook,
+    charMemory,
     chatId: ctx.chatId || null,
     characterId: ctx.characterId ?? null,
     messageId: lastIdx,

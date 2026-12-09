@@ -179,6 +179,17 @@ function dump(obj) {
   return JSON.stringify(obj, null, 1);
 }
 
+function memoryLines(ctx) {
+  const mem = ctx && ctx.charMemory;
+  const list = mem && Array.isArray(mem.list) ? mem.list : [];
+  const approx = Boolean(mem && mem.approx);
+  const lines = list.map((c) => '- ' + c.name + '：base=' + (c.baseTags || '（无）') + '｜outfit=' + (c.outfit || '（需按正文判断）'));
+  if (approx && lines.length) {
+    lines.unshift('（以下外貌取自其他聊天存档，只作发色/瞳色/体型的参考；服装必须完全按本段正文判断）');
+  }
+  return lines.join('\n');
+}
+
 function clip(text, max) {
   const s = String(text == null ? '' : text);
   if (!max || s.length <= max) return s;
@@ -206,7 +217,8 @@ export function buildStoryboardPrompt(ctx) {
 - 若正文包含性行为，如实在 action/pose/focus 里描述，不做净化、不省略、不用委婉语。
 - 场景数量 1-5 个：正文长就给 3-5 个，只有一瞬间就给 1 个。
 - sourceQuote 必须是从【待分镜正文】里逐字复制的一段连续原文（10-40 字），会被程序用于校验；引用前情或自行改写会导致该场景被丢弃。
-- 只输出 JSON，字段：scenes[]，每项包含 id/title/beats/participants[]/environment/mood/shot/nudity/sourceQuote。`;
+- 只输出 JSON，字段：scenes[]，每项包含 id/title/beats/participants[]/environment/mood/shot/nudity/sourceQuote。
+- 顶层必须是一个对象，且唯一内容键是 scenes 数组：{"scenes":[{...},{...}]}。禁止把 scene/location/characters/acts 之类字段摊平到顶层（程序会当成只有一幕，多幕信息全部丢失）。`;
 
   const history = ctx.messages.slice(0, -1);
   const user = [
@@ -245,7 +257,9 @@ export function buildAssetsPrompt(ctx, storyboard, picks) {
 - nameTag 用英文或罗马字，格式 'Name (Series)'；原创角色写 'Name (original)'。
 - outfit 必须写"当前场景实际穿着的状态"，包括已脱下的部分（例如 shirt lift, partially undressed, nude）。
 - 只输出 JSON：characters[]。`;
+  const memory = memoryLines(ctx);
   const user = [
+    memory ? '## 插件已记录的角色外貌（最高优先级，必须沿用；只允许被正文推翻）\n' + memory : '',
     '## 角色卡',
     cardText || '（无角色卡）',
     ctx.worldInfo.entries.length ? '## 世界书\n' + ctx.worldInfo.entries.slice(0, 16).map((e) => '- ' + e.comment + '：' + e.content).join('\n') : '',
@@ -292,6 +306,7 @@ export function buildTagPrompt(cfg, ctx, storyboard, picks, assets, feedback) {
     '## 正文\n' + ctx.targetText,
     '## 分镜\n' + dump(storyboard),
     '## 选帧\n' + dump(picks),
+    memoryLines(ctx) ? '## 已记录的角色外貌（base 与 outfit 默认沿用，只有正文明确改变时才改）\n' + memoryLines(ctx) : '',
     '## 角色外观锚点\n' + dump(assets),
     feedback ? '## 上一轮质检意见（必须全部修正）\n' + feedback : '',
     '## 画幅\n' + asArray(picks?.picks).map((pk, idx) => '第 ' + (idx + 1) + ' 段（' + (pk.sceneId || '') + '）：' + (pk.aspect || 'landscape')).join('；'),

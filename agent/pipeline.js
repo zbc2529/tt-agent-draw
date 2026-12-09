@@ -14,9 +14,67 @@ function squash(text) {
 }
 
 // sourceQuote 必须能在这段正文里逐字找到；找不到说明模型把前情当成了本段，直接丢弃。
-function normalizeStoryboard(json, targetText) {
+// 预填 '{' + json_object 组合下，部分模型（实测 gemini 系经中转）会忽略外壳，
+// 直接把单幕字段摊平到顶层：{scene, location, characters[], acts[]}。这里把它折回 scenes[]。
+function flatEnv(json) {
+  const s = json && typeof json.scene === 'object' && json.scene ? json.scene : json;
+  return {
+    location: String(s?.location || s?.scene || ''),
+    time: String(s?.time || ''),
+    weather: String(s?.weather || ''),
+  };
+}
+
+function flatChars(json) {
+  return asArray(json.characters).map((c) => ({
+    name: String(c?.name || ''),
+    role: String(c?.gender || c?.age_appearance || c?.role || ''),
+    emotion: asArray(c?.expression).join(', ') || String(c?.emotion || ''),
+    action: asArray(c?.state).join(', ') || String(c?.action || ''),
+    pose: String(c?.pose || ''),
+    facing: String(c?.facing || ''),
+    focus: asArray(c?.body).join(', ') || String(c?.appearance || ''),
+  })).filter((c) => c.name);
+}
+
+// deepseek 常把整段拆成 actions[]（一条动作一幕）而不是 scenes[]。
+// 一拍一幕正好就是我们要的分镜粒度，所以按 actions 展开，而不是压成一幕丢掉多图。
+function flatToScenes(json, limit) {
+  const env = flatEnv(json);
+  const chars = flatChars(json);
+  const mood = asArray(json.atmosphere).join(', ') || String(json.mood || '');
+  const shot = typeof json.camera === 'object' && json.camera ? JSON.stringify(json.camera) : String(json.camera || json.shot || '');
+  const acts = asArray(json.actions).length ? asArray(json.actions) : asArray(json.acts);
+  const mk = (beats, i) => ({
+    id: 'scene-' + (i + 1),
+    title: String(json.title || env.location || '场景 ' + (i + 1)),
+    beats: String(beats || ''),
+    participants: chars,
+    environment: env,
+    mood,
+    shot,
+    nudity: '',
+    sourceQuote: '',
+  });
+  if (acts.length > 1) {
+    return acts.slice(0, Math.max(1, limit)).map((a, i) => mk(typeof a === 'string' ? a : JSON.stringify(a), i));
+  }
+  return [mk(acts.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join('；'), 0)];
+}
+
+function sceneList(json, limit, log = () => {}) {
+  if (Array.isArray(json?.scenes) && json.scenes.length) return json.scenes;
+  if (json && (json.characters || json.location || json.scene || json.actions || json.acts)) {
+    const list = flatToScenes(json, limit);
+    log('模型未给 scenes[]，已按顶层字段摊平成 ' + list.length + ' 幕', 'warn');
+    return list;
+  }
+  return [];
+}
+
+function normalizeStoryboard(json, targetText, limit, log = () => {}) {
   const haystack = squash(targetText);
-  const scenes = asArray(json?.scenes).map((s, i) => ({
+  const scenes = sceneList(json, limit, log).map((s, i) => ({
     id: String(s?.id || 'scene-' + (i + 1)),
     title: String(s?.title || '场景 ' + (i + 1)),
     beats: String(s?.beats || ''),
@@ -112,7 +170,7 @@ export async function runAgentDraw(options) {
   onProgress('2/6 分镜拆解');
   const storyboardPrompt = buildStoryboardPrompt(ctx);
   const storyboardRaw = await callBrain(cfg, 1, storyboardPrompt.system, storyboardPrompt.user, SCHEMAS.storyboard, log);
-  const storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText);
+  const storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText, cfg.maxSegments, log);
   trace.rounds.push({ stage: 'storyboard', out: storyboard });
   log('分镜：' + storyboard.scenes.map((s) => s.title).join(' / ')
     + (storyboard.dropped ? '（丢弃 ' + storyboard.dropped + ' 个不在本段正文中的场景）' : ''));
