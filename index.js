@@ -7,7 +7,7 @@ import { runAgentDraw, retagSegment as retagOne } from './agent/pipeline.js';
 import { toRBQSegment, drawSegment, renderCard, replayCards, setRetagImpl, clearMessageDraws, parseStyles, styleSegment, drawPreview, imageToDataUrl } from './agent/render.js';
 import { mountUI } from './agent/ui.js';
 
-const VERSION = '0.4.1';
+const VERSION = '0.5.0';
 const LOG_LIMIT = 400;
 const state = {
   busy: false,
@@ -413,6 +413,32 @@ async function registerSlash() {
   }
 }
 
+/**
+ * 一次性把 RBQ 的 NAI 连接配置抄进本扩展的 cfg。
+ * 目的：出图不再"借" RBQ 的运行时设置，抄完之后卸载 RBQ 也能出图。
+ * 只填空字段，用户自己填过的值绝不覆盖。
+ */
+function adoptNaiSettings() {
+  const cfg = state.cfg;
+  const rbq = getRBQ();
+  if (!cfg || !rbq || !rbq.api || typeof rbq.api.getSettings !== 'function') return false;
+  let src = null;
+  try { src = rbq.api.getSettings(); } catch (err) { return false; }
+  if (!src) return false;
+  const map = [['naiBaseUrl', 'naiUrl'], ['naiApiKey', 'naiApiKey'], ['naiModel', 'naiModel'], ['naiSizePreset', 'naiSizePreset']];
+  const adopted = [];
+  for (const [mine, theirs] of map) {
+    const value = src[theirs];
+    if (cfg[mine] || !value) continue;
+    cfg[mine] = String(value);
+    adopted.push(mine);
+  }
+  if (!adopted.length) return false;
+  saveCfg();
+  log('已把 RBQ 的 NAI 配置抄进本扩展（' + adopted.join('/') + '），之后可脱离 RBQ 出图');
+  return true;
+}
+
 async function bootstrap() {
   await waitForHost(30000);
   const { st, ext } = await loadST();
@@ -434,6 +460,7 @@ async function bootstrap() {
     log('RBQ 90s 内未就绪；出图会失败，但设置面板仍可用', 'warn');
   } else {
     log('RBQ 就绪：version ' + (rbq.version || '?') + '，generationContextVersion ' + rbq.api.generationContextVersion);
+    adoptNaiSettings();
   }
 
   mountConsole();

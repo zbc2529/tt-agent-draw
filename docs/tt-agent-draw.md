@@ -13,14 +13,15 @@ SillyTavern/TauriTavern 聊天
 tt-agent-draw（本扩展，ESM）
         │  6 段管线，5 次 LLM 调用（可降到 4 次）
         ▼
-RBQ.api.generateSdtImage(segment, prompt, reason, meta, onProgress)
-        │  NAI v4/v5 payload：base_caption + char_captions[]
-        ▼
-RBQ 内联卡片（st-scene-trigger-inline-wrap）渲染进 .mes_text
+cfg.engine === 'native'（v0.5.0 默认）            cfg.engine === 'rbq'
+        │  agent/native.js 自己 POST /ai/generate-image   │  RBQ.api.generateSdtImage(...)
+        │  zip → DecompressionStream → PNG                │  NAI v4/v5 payload 由 RBQ 拼
+        ▼                                                 ▼
+自建 IndexedDB tt-agent-draw-cache  ← 记录写 chat[i].extra.rbq_images →  内联卡片渲染进 .mes_text
 ```
 
-- 不改 RBQ 主扩展、不改内嵌 `rbq-smart-draw-trigger` 插件源码；本扩展只调用 `window.RBQ.api` 的公开面。
-- 图片字节进 IndexedDB `st-scene-trigger-image-cache`（store `images`，key = `cacheId`）。
+- 不改 RBQ 主扩展、不改内嵌 `rbq-smart-draw-trigger` 插件源码；RBQ 存在时本扩展只调用 `window.RBQ.api` 的公开面，不存在时（v0.5.0 native 引擎）完全不碰它。
+- 图片字节：native 引擎进自建 IndexedDB `tt-agent-draw-cache`（store `images`，key = `ttad-xxx`）；rbq 引擎进 `st-scene-trigger-image-cache`。
 - **消息元数据要本扩展自己补**：RBQ 的 `generateSdtImage` 只落 IndexedDB，不会 append 到
   `chat[i].extra.rbq_images`。`render.js: persistImageRecord()` 在每张图出完后写一条
   `{cacheId,url:'null',prompt,sourcePrompt,model,mode,reason,createdAt}` 进该消息的
@@ -419,3 +420,96 @@ robocopy src\tt-agent-draw TauriTavernData\default-user\extensions\tt-agent-draw
 ```
 
 刷新页面后版本徽标应显示 `v0.4.1`；`cfgVersion` 会自动补 `stylePresets` / `guardNonFurry` 等新键。
+## 12. v0.5.0：内建 NAI 出图通道（脱离 RBQ）
+
+### 12.1 为什么必须自己发请求
+
+老架构里出图是「把 tag 交给 RBQ 的 `generateSdtImage`」。这条依赖有两个后遗症：
+
+1. tag 是我们的，图是 RBQ 的 —— 卡片 DOM、IndexedDB 库、失败重试、seed 全归 RBQ，出问题只能看它的黑盒；
+2. 想卸掉 RBQ 就出不了图，用户的 NAI Key 只能挂在 RBQ 的 settings 里被「借用」。
+
+v0.5.0 起 `cfg.engine` 默认 `native`：请求体自己拼、字节自己取、缓存自己存、卡片自己画。RBQ 从「必需依赖」降级为「可选回落」。
+
+### 12.2 请求格式（从 RBQ bundle 逆向出来的，实测可用）
+
+```
+POST {base}/ai/generate-image
+Authorization: Bearer <NAI_KEY>
+Content-Type: application/json
+
+{
+  "input": "<base_caption>, <char1 caption>, <char2 caption>",
+  "model": "nai-diffusion-5-full",
+  "action": "generate",
+  "parameters": {
+    "params_version": 4,
+    "width": 832, "height": 1216,
+    "scale": 5, "sampler": "k_euler_ancestral", "steps": 28,
+    "seed": <random>,
+    "n_samples": 1,
+    "negative_prompt": "<uc>",
+    "v4_prompt": {
+      "caption": { "base_caption": "<scene>", "char_captions": [{ "char_caption": "...", "centers": [{ "x": 0.5, "y": 0.5 }] }] },
+      "use_coords": false, "use_order": true, "legacy_uc": false
+    },
+    "v4_negative_prompt": { "caption": { "base_caption": "<uc>", "char_captions": [] }, "use_order": false }
+  }
+}
+```
+
+- `use_coords` 只有**每个角色都带 center** 时才置 true；缺一个就整体关掉（否则 NAI 会把角色挤到同一个点上）。
+- `base` 必须做归一化：`normalizeBase()` 去掉尾斜杠和已存在的 `/ai/generate-image`。RBQ 的 `naiUrl` 往往已经是全路径，直接再拼一次会 404（`{"statusCode":404,"message":"Not Found"}`）。
+
+### 12.3 响应是流式 zip，别用本地头读大小
+
+返回 `200 binary/octet-stream`，body 是一个 **zip**，里面单个条目 `image_0.png`（method 8 deflate）。
+本地文件头里的 `csize` 是 0（流式写），照本地头解析会拿到空数据，看起来就像「CORS 挂了 / Failed to fetch」。正确做法是走 EOCD 找中央目录：
+
+1. 从尾部扫 `0x06054b50`（EOCD）→ 拿中央目录偏移与条目数；
+2. 读 `0x02014b50`（中央目录项）→ 拿 `csize`、`localHeaderOffset`；
+3. 跳到本地头（`0x04034b50`），跳过文件名+extra，切出压缩数据；
+4. `new DecompressionStream('deflate-raw')` 解压（浏览器原生，无需 pako），得到 PNG（签名 `89 50 4E 47`）。
+
+832×1216 / 28 步实测 5.7–9.6 s 一张，PNG 约 1.2 MB。
+
+### 12.4 缓存与卡片自己管
+
+- `agent/store.js`：独立 IndexedDB `tt-agent-draw-cache`（store `images`，keyPath `id`），存 `{id, blob, thumbnailBlob, prompt, model, seed, createdAt}`。**不存 base64** —— 1.2 MB PNG 塞进聊天存档会直接撑爆。cacheId 形如 `ttad-mxg3uakt-t2js16`。
+- 聊天侧记录仍写 `chat[i].extra.rbq_images`（沿用 RBQ 的字段形状，`mode:"native"`），这样 RBQ 在时它也能看见这些图，重放逻辑共用一套。
+- 卡片：RBQ 在 → 用它的 `createPromptCard` + `renderInlineGeneratedImage`；RBQ 不在 → `buildOwnCard()` 画 `.tt-agent-draw-card-own`（含 `.st-scene-trigger-inline-result` 槽与 `.tt-agent-draw-caption`）。
+- 取图顺序：`result.url → result.blob → 自建 store(getImage) → RBQ getCachedImageRecord`。刷新后 blob URL 失效，靠自建 store 重建。
+
+### 12.5 一次性继承 RBQ 的 NAI 配置
+
+`index.js: adoptNaiSettings()` 在 RBQ 就绪后跑一次：只填 `naiBaseUrl/naiApiKey/naiModel/naiSizePreset` 里**为空**的字段（用户填过的一个都不覆盖），然后 `saveCfg()`。
+抄完之后 Key 就落在本扩展自己的 settings 里，**卸载 RBQ 也能出图**。
+
+实测（stub 掉 `window.RBQ = undefined` 再直接 `drawPreview`）：9.6 s 出图 788 KB，卡片走 `.tt-agent-draw-card-own`，全链路无 RBQ 参与。没抄之前则会抛 `没有 NAI API Key：在「通道」页填写，或保留 RBQ 的 NAI 配置` —— 这句话就是「还在借 RBQ」的证据。
+
+### 12.6 面板按钮对比度
+
+用户说的「白色识别度低」指浅底浅字的按钮（清空日志/复制日志/主按钮）。`style.css` 统一改为：
+`.menu_button` 深底 `#2b2f3a` + 浅字 `#eef1f7` + 边框 `#454b5c`；`.ttad-primary` 实心蓝 `#3b62d6`；`.ttad-abort` 实心红 `#7a3030`；都带 `!important` 防主题覆盖。
+
+### 12.7 通道配置项（「通道」页顶部「出图通道」组）
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `engine` | `native` | `native` 自己发请求；`rbq` 交回 RBQ（老行为） |
+| `naiBaseUrl` | 空 | 空=先看 RBQ，再空则 `https://gnai.rbq.my` |
+| `naiApiKey` | 空 | 空=先看 RBQ；抄一次之后就不会再空 |
+| `naiModel` | `nai-diffusion-5-full` | |
+| `naiSizePreset` | `1216x832` | `aspectPerPick` 开启时按镜头画幅覆盖 |
+| `naiSteps` / `naiSampler` / `naiScale` | 28 / `k_euler_ancestral` / 5 | |
+| `naiTimeoutMs` | 180000 | 单张超时 |
+
+### 12.8 升级到 0.5.0
+
+```powershell
+robocopy src\tt-agent-draw TauriTavernData\default-user\extensions\tt-agent-draw /E
+```
+
+刷新页面后徽标 `v0.5.0`，`window.__TT_AGENT_DRAW__.state.cfg.engine === 'native'`。
+`cfgVersion` 从 10 迁到 11，新键自动补齐；老用户的 RBQ 配置会被 `adoptNaiSettings()` 抄一份进来自用。
+

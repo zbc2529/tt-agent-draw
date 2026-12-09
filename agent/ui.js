@@ -280,6 +280,21 @@ export function mountUI({ state, b, handlers }) {
   };
 
   const channel = () => {
+    const engineBox = el('div', 'tt-agent-draw-grid');
+    engineBox.append(
+      b.selectInput('engine', '出图引擎', [
+        ['native', '内建直连 NAI（推荐，不依赖 RBQ）'],
+        ['rbq', '交给 SillyTavern-RBQ-Draw'],
+      ]),
+      b.textInput('naiBaseUrl', 'NAI 地址（留空复用 RBQ）', 'https://gnai.rbq.my'),
+      b.textInput('naiApiKey', 'NAI API Key（留空复用 RBQ）'),
+      b.textInput('naiModel', 'NAI 模型'),
+      b.textInput('naiSizePreset', '默认画幅（宽x高）', '1216x832'),
+      b.numberInput('naiSteps', '步数', 1, 50),
+      b.textInput('naiSampler', '采样器'),
+      b.numberInput('naiScale', 'CFG Scale', 0, 10, 0.5),
+      b.numberInput('naiTimeoutMs', '单图超时(ms)', 10000, 600000, 5000),
+    );
     const g = el('div', 'tt-agent-draw-grid');
     g.append(
       b.textInput('llmBaseUrl', 'LLM Base URL', 'https://api.example.com/v1'),
@@ -292,7 +307,14 @@ export function mountUI({ state, b, handlers }) {
       b.checkbox('prefillJson', 'assistant 预填 JSON（压思维链）'),
     );
     const box = el('div', 'ttad-stack');
-    box.append(b.hint('三条通道按「直连 → RBQ 内置 → ST 原生」降级；被拒答或返回非 JSON 时自动换下一个模型。'), g);
+    box.append(
+      el('div', 'ttad-label', '出图通道'),
+      b.hint('内建通道自己 POST /ai/generate-image、自己解 zip、自己存图，装不装 RBQ 都能出图；NAI 字段留空时自动复用 RBQ 的配置。'),
+      engineBox,
+      el('div', 'ttad-label', '文字通道（分镜 / 选帧 / tag / 质检）'),
+      b.hint('三条通道按「直连 → RBQ 内置 → ST 原生」降级；被拒答或返回非 JSON 时自动换下一个模型。'),
+      g,
+    );
     return box;
   };
 

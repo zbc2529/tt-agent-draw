@@ -1,7 +1,15 @@
-// Stage 7: hand a finished segment to RBQ's NAI channel and render the result
-// into the chat message as an inline card.
+// Stage 7: hand a finished segment to the image engine (内建 NAI 直连，RBQ 作为可选回落)
+// and render the result into the chat message as an inline card.
 
 import { getRBQ, loadST } from './env.js';
+import { nativeDraw } from './native.js';
+import { getImage, deleteImage } from './store.js';
+
+/** 出图引擎：'native' = 本扩展直连 NAI；'rbq' = 交给 SillyTavern-RBQ-Draw。 */
+export function engineOf(cfg) {
+  const value = String((cfg && cfg.engine) || 'native').toLowerCase();
+  return value === 'rbq' ? 'rbq' : 'native';
+}
 
 /** NAI ignores A1111-style 1.2::tag:: weights; rewrite them as brace emphasis. */
 export function normalizeEmphasis(text) {
@@ -371,9 +379,13 @@ export function styleSegment(cfg, seg, styleTags) {
  * 只把缩略图给面板用，所以不需要 messageId。
  */
 export async function drawPreview(cfg, seg, onProgress = () => {}) {
-  const api = getRBQ()?.api;
-  if (!api) throw new Error('RBQ 未加载');
   const prompt = buildDrawPrompt(seg);
+  if (engineOf(cfg) === 'native') {
+    const out = await nativeDraw(cfg, { ...seg, aspect: 'landscape' }, prompt, onProgress);
+    return out;
+  }
+  const api = getRBQ()?.api;
+  if (!api) throw new Error('出图引擎设为 RBQ，但 RBQ 未加载');
   const restore = cfg.aspectPerPick ? await applyAspect(api, 'landscape') : null;
   let result = null;
   try {
@@ -439,6 +451,7 @@ async function applyAspect(api, aspect) {
 /** 重画替换了卡片：旧 cacheId 的记录必须一起删，否则刷新后同一段会冒出两张卡。 */
 export async function dropImageRecord(cfg, messageId, cacheId) {
   if (!cacheId || !Number.isInteger(messageId)) return false;
+  try { await deleteImage(cacheId); } catch (err) { console.warn('[tt-agent-draw] 删除图片缓存失败', err); }
   const { ext } = await loadST();
   const ctx = ext.getContext();
   const message = ctx && ctx.chat ? ctx.chat[messageId] : null;
@@ -472,6 +485,11 @@ export async function clearMessageDraws(cfg, messageId) {
   const next = list.filter((r) => !r || String(r.reason || '') !== reason);
   const removed = list.length - next.length;
   if (!removed) return 0;
+  for (const rec of list) {
+    if (rec && String(rec.reason || '') === reason && rec.cacheId) {
+      try { await deleteImage(String(rec.cacheId)); } catch (err) { console.warn('[tt-agent-draw] 清理图片缓存失败', err); }
+    }
+  }
   message.extra.rbq_images = next;
   if (message.extra.rbq_image && String(message.extra.rbq_image.reason || '') === reason) {
     message.extra.rbq_image = next.length ? next[next.length - 1] : null;
@@ -481,15 +499,23 @@ export async function clearMessageDraws(cfg, messageId) {
 }
 
 export async function drawSegment(cfg, messageId, seg, onProgress = () => {}) {
+  const prompt = buildDrawPrompt(seg);
+  const started = Date.now();
+
+  // 内建通道：自己发请求、自己解 zip、自己存字节，不碰 RBQ 的任何接口。
+  if (engineOf(cfg) === 'native') {
+    const result = await nativeDraw(cfg, seg, prompt, onProgress);
+    const persisted = await persistImageRecord(cfg, messageId, seg, result);
+    return { ...result, prompt, persisted: !!persisted };
+  }
+
   const rbq = getRBQ();
   const api = rbq && rbq.api;
-  if (!api) throw new Error("RBQ 未加载，无法调用 NAI 渠道");
+  if (!api) throw new Error("出图引擎设为 RBQ，但 RBQ 未加载");
 
-  const prompt = buildDrawPrompt(seg);
   const meta = { messageId: Number.isInteger(messageId) ? messageId : undefined };
   if (seg.negative) meta.negative_prompt = seg.negative;
 
-  const started = Date.now();
   const restore = cfg.aspectPerPick ? await applyAspect(api, seg.aspect) : null;
   let result;
   try {
@@ -625,6 +651,15 @@ export async function persistImageRecord(cfg, messageId, seg, result) {
 export async function imageToDataUrl(result, maxSide = 768, quality = 0.82) {
   const api = getRBQ()?.api;
   let blob = result && result.blob instanceof Blob ? result.blob : null;
+  if (!blob && result && result.cacheId) {
+    try {
+      const own = await getImage(String(result.cacheId));
+      if (own && own.blob instanceof Blob) blob = own.blob;
+      else if (own && own.thumbnailBlob instanceof Blob) blob = own.thumbnailBlob;
+    } catch (err) {
+      console.warn('[tt-agent-draw] 读取自建图片缓存失败', err);
+    }
+  }
   if (!blob && api && result && result.cacheId && typeof api.getCachedImageRecord === 'function') {
     try {
       const rec = await api.getCachedImageRecord(result.cacheId);
@@ -674,7 +709,17 @@ function usableUrl(value) {
 async function resolveImageUrl(api, result) {
   const direct = usableUrl(result && result.url);
   if (direct) return direct;
-  const cacheId = result && result.cacheId;
+  if (result && result.blob instanceof Blob) return URL.createObjectURL(result.blob);
+  const cacheId = String((result && result.cacheId) || '');
+  // 自建通道的图存在我们自己的库里；RBQ 的库只在引擎设为 rbq 时才有意义。
+  if (cacheId) {
+    try {
+      const own = await getImage(cacheId);
+      if (own && own.blob instanceof Blob) return URL.createObjectURL(own.blob);
+    } catch (err) {
+      console.warn('[tt-agent-draw] 读取自建图片缓存失败', err);
+    }
+  }
   if (!api || !cacheId || typeof api.getCachedImageRecord !== 'function') return '';
   try {
     const rec = await api.getCachedImageRecord(cacheId);
@@ -915,11 +960,26 @@ function attachCardActions(cfg, messageId, seg, wrapper, result) {
   wrapper.appendChild(bar);
 }
 
-/** Render the generated image into the chat message through an RBQ inline card. */
+/** 没装 RBQ 时的自绘卡片：只保证「图片槽 + 元信息 + 操作条」三件套，样式走 style.css。 */
+function buildOwnCard(result, seg) {
+  if (typeof document === 'undefined') return null;
+  const wrap = document.createElement('div');
+  wrap.className = 'tt-agent-draw-card tt-agent-draw-card-own';
+  const slot = document.createElement('div');
+  slot.className = 'st-scene-trigger-inline-result tt-agent-draw-slot';
+  const caption = document.createElement('div');
+  caption.className = 'tt-agent-draw-caption';
+  const text = String((result && result.prompt) || (seg && seg.label) || '');
+  caption.textContent = (seg && seg.label ? seg.label + ' · ' : '') + text.slice(0, 90);
+  caption.title = text;
+  wrap.append(slot, caption);
+  return wrap;
+}
+
+/** Render the generated image into the chat message as an inline card. */
 export async function renderCard(cfg, messageId, seg, result) {
   const rbq = getRBQ();
   const api = rbq && rbq.api;
-  if (!api || typeof api.createPromptCard !== 'function') return null;
   if (!Number.isInteger(messageId)) return null;
 
   const container = findTextContainer(messageId);
@@ -934,19 +994,24 @@ export async function renderCard(cfg, messageId, seg, result) {
   const existing = container.querySelector(selector);
   if (existing) return existing;
 
+  // RBQ 在就用它的卡片（样式与它自己的图一致）；没装 RBQ 时用本扩展自绘的卡，
+  // 两条路径都只产出 .tt-agent-draw-card + 图片槽，下面的重绘/重写按钮完全复用。
   let wrapper = null;
-  try {
-    wrapper = api.createPromptCard({
-      messageId,
-      prompt: (result && result.prompt) || (seg && seg.scene) || 'tt-agent-draw',
-      raw: '[tt-agent-draw]',
-      id: cardId + ':' + Math.random().toString(36).slice(2, 7),
-      label: 'tt-agent-draw',
-    });
-  } catch (err) {
-    console.warn('[tt-agent-draw] createPromptCard 失败', err);
-    return null;
+  if (api && typeof api.createPromptCard === 'function') {
+    try {
+      wrapper = api.createPromptCard({
+        messageId,
+        prompt: (result && result.prompt) || (seg && seg.scene) || 'tt-agent-draw',
+        raw: '[tt-agent-draw]',
+        id: cardId + ':' + Math.random().toString(36).slice(2, 7),
+        label: 'tt-agent-draw',
+      });
+    } catch (err) {
+      console.warn('[tt-agent-draw] createPromptCard 失败，改自绘卡片', err);
+      wrapper = null;
+    }
   }
+  if (!(wrapper instanceof HTMLElement)) wrapper = buildOwnCard(result, seg);
   if (!(wrapper instanceof HTMLElement)) return null;
 
   wrapper.classList.add('tt-agent-draw-card');
@@ -958,7 +1023,7 @@ export async function renderCard(cfg, messageId, seg, result) {
 
   const url = await resolveImageUrl(api, result);
   let rendered = false;
-  if (url && typeof api.renderInlineGeneratedImage === 'function') {
+  if (url && api && typeof api.renderInlineGeneratedImage === 'function') {
     try {
       api.renderInlineGeneratedImage(wrapper, { ...(result || {}), url });
       rendered = !!wrapper.querySelector('img');

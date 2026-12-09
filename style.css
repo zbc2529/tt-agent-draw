@@ -116,6 +116,36 @@
   margin: 4px auto;
 }
 
+/* 没装 RBQ 时的自绘卡片 */
+.tt-agent-draw-card-own {
+  margin: 8px 0;
+  padding: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.18);
+}
+.tt-agent-draw-slot:empty::before {
+  content: '出图后图片会显示在这里';
+  display: block;
+  font-size: 0.8em;
+  opacity: 0.5;
+  padding: 12px 0;
+  text-align: center;
+}
+.tt-agent-draw-caption {
+  font-size: 0.76em;
+  line-height: 1.4;
+  opacity: 0.6;
+  margin-top: 4px;
+  word-break: break-all;
+}
+.tt-agent-draw-meta {
+  font-size: 0.75em;
+  font-family: ui-monospace, Consolas, monospace;
+  opacity: 0.6;
+  margin-top: 2px;
+}
+
 /* ── 悬浮球 ─────────────────────────────────────────────── */
 .ttad-fab {
   position: fixed;
@@ -253,8 +283,33 @@
 .ttad-chips .tt-agent-draw-field > span { flex: 0 0 auto; min-width: 0; }
 .ttad-chips .tt-agent-draw-field > input[type='checkbox'] { order: -1; }
 .ttad-statusline { font-size: 0.86em; opacity: 0.9; min-height: 1.3em; }
-.ttad-primary { border-color: rgba(96, 120, 255, 0.7) !important; }
-.ttad-abort { border-color: rgba(255, 107, 107, 0.7) !important; }
+/* 按钮统一用深底浅字：TT 的 .menu_button 在浅色/自定义主题下是"浅底 + 浅字"，
+   截图里"清空日志/复制日志"就是这么糊成一片的。这里不吃主题，自己给对比度。 */
+#tt-agent-draw-console .menu_button,
+#tt-agent-draw-console .ttad-btn {
+  background: #2b2f3a;
+  color: #eef1f7;
+  border: 1px solid #454b5c;
+  border-radius: 6px;
+  padding: 4px 10px;
+  margin: 0;
+  font: inherit;
+  font-size: 0.92em;
+  line-height: 1.5;
+  cursor: pointer;
+}
+#tt-agent-draw-console .menu_button:hover,
+#tt-agent-draw-console .ttad-btn:hover {
+  background: #363b49;
+  border-color: #5b6478;
+  color: #ffffff;
+}
+#tt-agent-draw-console .menu_button:disabled,
+#tt-agent-draw-console .ttad-btn:disabled { opacity: 0.55; cursor: default; }
+.ttad-primary { background: #3b62d6 !important; border-color: #4a72ea !important; color: #ffffff !important; }
+.ttad-primary:hover { background: #4a72ea !important; }
+.ttad-abort { background: #7a3030 !important; border-color: #a54343 !important; color: #ffe9e9 !important; }
+.ttad-abort:hover { background: #a54343 !important; }
 .ttad-log { max-height: 42vh; }
 
 /* ── 画风预设：每条一行 缩略图 + 名称 + 打样 ───────────── */

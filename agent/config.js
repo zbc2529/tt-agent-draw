@@ -51,6 +51,18 @@ export const DEFAULTS = {
   insertAtQuote: true, // 卡片插在 sourceQuote 落点之后，而不是一律追加到消息末尾
   aspectPerPick: true, // 每个 pick 的 aspect 决定画幅（横/竖/方），而不是全用 RBQ 的全局预设
   drawReason: 'tt-agent-draw',
+  // 出图通道：'native' = 本扩展直连 NAI（自己发请求、自己解 zip、自己存图，不再依赖 RBQ）；
+  // 'rbq' = 交给 SillyTavern-RBQ-Draw 的 generateSdtImage（老路径，留着做对照/回退）。
+  engine: 'native',
+  naiBaseUrl: '', // 留空 = 复用 RBQ 的 naiUrl，再空则 https://gnai.rbq.my
+  naiApiKey: '', // 留空 = 复用 RBQ 的 naiApiKey
+  naiModel: 'nai-diffusion-5-full',
+  naiSizePreset: '1216x832',
+  naiSteps: 28,
+  naiSampler: 'k_euler_ancestral',
+  naiScale: 5,
+  naiTimeoutMs: 180000,
+  naiUcPreset: 0,
   // 破甲三件套（借 RBQ smart-draw 的实测配置）：
   //  - useRbqJailbreak：复用它的中文「视觉解析引擎」预设文本，仅对非 Claude 模型生效
   //  - prefillJson：assistant 预填 '{'，跳过开场白/拒答模板，同时压制思维链
@@ -96,7 +108,7 @@ export const DEFAULTS = {
   cfgVersion: 9,
 };
 
-const CFG_VERSION = 10;
+const CFG_VERSION = 11;
 const DEAD_TEXT = ['[enterprise]gemini-4-argon', '[enterprise]gemini-3.1-pro-preview', '[官逆]gemini-4-argon'];
 // 历次默认值（逐字匹配才搬正，避免覆盖用户主动选择）。
 const LEGACY_LLM_PRIMARY = ['[enterprise]gemini-4-argon', 'gemini-4-argon-pg', '[pg]gemini-4-argon'];
@@ -177,6 +189,14 @@ function migrate(cfg) {
     if (Number(cfg.maxDrawsPerRun) === 4) cfg.maxDrawsPerRun = DEFAULTS.maxDrawsPerRun;
     if (cfg.minDrawsPerRun == null) cfg.minDrawsPerRun = DEFAULTS.minDrawsPerRun;
     if (cfg.redrawReplaces == null) cfg.redrawReplaces = DEFAULTS.redrawReplaces;
+  }
+  if (version < 11) {
+    // v11：出图改成本扩展直连 NAI。引擎默认 native，NAI 字段留空 → 运行时回落到 RBQ 的配置，
+    // 所以老用户升级后不用改任何东西，RBQ 有没有都不影响出图。
+    if (!cfg.engine) cfg.engine = DEFAULTS.engine;
+    if (cfg.naiModel == null) cfg.naiModel = DEFAULTS.naiModel;
+    if (cfg.naiSizePreset == null) cfg.naiSizePreset = DEFAULTS.naiSizePreset;
+    if (cfg.naiSteps == null) cfg.naiSteps = DEFAULTS.naiSteps;
   }
   cfg.cfgVersion = CFG_VERSION;
   // 兜底：按「与历次默认值逐字相同」搬正，而不是靠版本号——版本号一旦被写过就再也回不去，
