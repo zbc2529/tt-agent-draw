@@ -7,7 +7,11 @@ export const DEFAULTS = {
   autoRun: false,
   debounceMs: 1500,
   contextMessages: 4, // 前情条数；只有最后一条会被分镜，其余仅作背景
-  maxSegments: 3, // 一次规划最多几段（= 最多几个 pick）
+  // 一次规划最多几个「镜头」。镜头 = 一张图 = 一个动作焦点，
+  // 所以这个数字是上限而不是目标：实际数量由正文长度与动作数决定（见 pipeline.drawShotLimit）。
+  maxSegments: 6,
+  shotCharsPer: 700, // 每多少字正文期望一个镜头（下限保护，避免长文只画一张）
+  autoCoverRetry: true, // 分镜漏拍时自动补一次（把漏掉的句子回喂给分镜模型）
   characterCardChars: 2400,
   worldInfoChars: 5000,
   lorebookChars: 5000,
@@ -36,6 +40,8 @@ export const DEFAULTS = {
   // 'scenes'=先归纳分镜再选帧（默认，画面连贯）；'paragraphs'=照 RBQ 原逻辑按段切、每段一张。
   pickMode: 'scenes',
   drawAllSegments: true,
+  // 一幕一张会跟着正文长度涨到八九张，这里给个硬上限，超了按覆盖句数挑重点。
+  maxDrawsPerRun: 4,
   imagesPerRun: 3,
   insertAtQuote: true, // 卡片插在 sourceQuote 落点之后，而不是一律追加到消息末尾
   aspectPerPick: true, // 每个 pick 的 aspect 决定画幅（横/竖/方），而不是全用 RBQ 的全局预设
@@ -49,7 +55,7 @@ export const DEFAULTS = {
   // 继承 RBQ 的角色外貌记忆（baseTags + currentOutfit，按聊天存档）
   useCharMemory: true,
   qualityPrefix: 'best quality, amazing quality, very aesthetic, absurdres',
-  baseNegative: 'lowres, bad anatomy, bad hands, worst quality, low quality, jpeg artifacts, text, watermark, signature, multiple views, extra digits',
+  baseNegative: 'lowres, bad anatomy, bad hands, extra hands, fused fingers, mutated hands, extra limbs, too many fingers, worst quality, low quality, jpeg artifacts, text, watermark, signature, multiple views, extra digits',
   charUcDefault: 'multiple views, text, watermark, bad anatomy',
   applyCharCaptions: true,
   showDebug: true,
@@ -69,10 +75,10 @@ export const DEFAULTS = {
   // 接管 RBQ「开始解析/生成 tag」按钮：点它等于点本扩展的「对最新消息生图」。
   // 关闭后该按钮回到 RBQ 自己的单次 tagger 逻辑。
   interceptTrigger: true,
-  cfgVersion: 7,
+  cfgVersion: 9,
 };
 
-const CFG_VERSION = 7;
+const CFG_VERSION = 9;
 const DEAD_TEXT = ['[enterprise]gemini-4-argon', '[enterprise]gemini-3.1-pro-preview', '[官逆]gemini-4-argon'];
 // 历次默认值（逐字匹配才搬正，避免覆盖用户主动选择）。
 const LEGACY_LLM_PRIMARY = ['[enterprise]gemini-4-argon', 'gemini-4-argon-pg', '[pg]gemini-4-argon'];
@@ -125,11 +131,26 @@ function migrate(cfg) {
     if (/\[enterprise\]|\[官逆\]/.test(String(cfg.llmModels || ''))) cfg.llmModels = DEFAULTS.llmModels;
     if (/\[官逆\]|「CP」/.test(String(cfg.vlmModels || ''))) cfg.vlmModels = DEFAULTS.vlmModels;
   }
+  if (version < 9) {
+    // v9：v0.3.5 之前的手部崩坏（两只左手/多指）靠负面词压，老配置里没有这几个词，补上。
+    const neg = String(cfg.baseNegative || '');
+    if (neg && !/extra hands/.test(neg)) {
+      cfg.baseNegative = neg.replace(/bad hands,?/, 'bad hands, extra hands, fused fingers, mutated hands, extra limbs, too many fingers,');
+    }
+    if (cfg.maxDrawsPerRun == null) cfg.maxDrawsPerRun = DEFAULTS.maxDrawsPerRun;
+  }
   if (version < 7) {
     // v7：破甲/记忆三项默认开（都是纯增量，关掉即恢复旧行为）。
     if (cfg.useRbqJailbreak == null) cfg.useRbqJailbreak = DEFAULTS.useRbqJailbreak;
     if (cfg.prefillJson == null) cfg.prefillJson = DEFAULTS.prefillJson;
     if (cfg.useCharMemory == null) cfg.useCharMemory = DEFAULTS.useCharMemory;
+  }
+  if (version < 8) {
+    // v8：镜头级分镜（一个动作一张图）。旧的 3 段上限会强行把「双飞两个动作」压成一张，
+    // 只有从没改过的人（仍等于旧默认 3）才搬正到 6。
+    if (Number(cfg.maxSegments) === 3) cfg.maxSegments = DEFAULTS.maxSegments;
+    if (cfg.shotCharsPer == null) cfg.shotCharsPer = DEFAULTS.shotCharsPer;
+    if (cfg.autoCoverRetry == null) cfg.autoCoverRetry = DEFAULTS.autoCoverRetry;
   }
   cfg.cfgVersion = CFG_VERSION;
   // 兜底：按「与历次默认值逐字相同」搬正，而不是靠版本号——版本号一旦被写过就再也回不去，

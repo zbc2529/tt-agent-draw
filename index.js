@@ -450,7 +450,7 @@ async function bootstrap() {
   setTimeout(() => {
     replayAll().catch((err) => console.warn('[tt-agent-draw] 首屏重放失败', err));
   }, 2500);
-  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.4' };
+  window.__TT_AGENT_DRAW__ = { state, runOnce, drawFromLast, replayAll, clearMessage, version: '0.3.7' };
   log('初始化完成');
 }
 

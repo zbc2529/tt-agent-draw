@@ -9,6 +9,11 @@ function asArray(value) {
   return Array.isArray(value) ? value : [];
 }
 
+function clip(text, max) {
+  const t = String(text == null ? '' : text);
+  return t.length <= max ? t : t.slice(0, max) + '…';
+}
+
 function squash(text) {
   return String(text == null ? '' : text).replace(/[\s\u3000]+/g, '').replace(/[，。！？、；：""''「」『』（）()…—\-~～"'.,!?;:]/g, '');
 }
@@ -72,6 +77,69 @@ function sceneList(json, limit, log = () => {}) {
   return [];
 }
 
+/**
+ * 漏拍检查：把正文按句切开，逐句看有没有被某个镜头的 coverage / sourceQuote 逐字覆盖。
+ * 这是确定性的，不靠模型自觉——它只负责把"这段没安排镜头"这件事指出来。
+ */
+/** 镜头数 = 按字数估的动作数，夹在 [1, maxSegments] 之间。长文不该被 3 段上限压成 3 张。 */
+/**
+ * 一幕一张时镜头可能有八九个，全出太贵。首尾必留（开场与收束），
+ * 其余按 coverage 信息量从多到少补，最后恢复正文时间顺序。
+ */
+function pickTargets(list, limit) {
+  if (!limit || list.length <= limit) return list;
+  const keep = new Set([0, list.length - 1]);
+  const scored = list
+    .map((seg, i) => ({
+      i,
+      score: ((seg.coverage || []).length) * 2 + String(seg.beats || seg.quote || '').length / 60,
+    }))
+    .filter((x) => !keep.has(x.i))
+    .sort((a, b) => b.score - a.score || a.i - b.i);
+  for (const row of scored) {
+    if (keep.size >= limit) break;
+    keep.add(row.i);
+  }
+  return list.filter((_, i) => keep.has(i));
+}
+
+function drawShotLimit(cfg, text) {
+  const cap = Math.max(1, Number(cfg.maxSegments) || 6);
+  const per = Math.max(200, Number(cfg.shotCharsPer) || 700);
+  const chars = squash(text || '').length;
+  return Math.min(cap, Math.max(1, Math.ceil(chars / per)));
+}
+// 这段正文常常是人设/世界书/剧情推进指令的混合体，不是纯叙事。
+// 这些句子永远不该参与漏拍统计，否则补拍会把指令当成剧情去画。
+const NON_NARRATIVE = /(系统|提示|用户|指令|要求|输出|字数|推进|场外|设定|规则|格式|JSON|json|【|】|\{\{|\}\}|<|>|^[-*#>]|：$)/;
+
+function splitSentences(text) {
+  return String(text || '')
+    .split(/[。！？!?\n]+/)
+    .map((x) => x.trim())
+    .filter((x) => x.length >= 10)
+    .filter((x) => (x.match(/[一-龥]/g) || []).length >= 6)
+    .filter((x) => !NON_NARRATIVE.test(x));
+}
+
+/** 句子是否被某个镜头覆盖：用 8 字滑窗匹配，模型引用半句也算覆盖。 */
+function coveredBy(line, haystack) {
+  const key = squash(line);
+  if (!key) return true;
+  if (haystack.includes(key.slice(0, 24))) return true;
+  const win = 8;
+  for (let i = 0; i + win <= key.length; i += win) {
+    if (haystack.includes(key.slice(i, i + win))) return true;
+  }
+  return haystack.includes(key.slice(-win));
+}
+
+function checkCoverage(targetText, scenes) {
+  const rows = splitSentences(targetText);
+  const quoted = squash(scenes.map((s) => [s.sourceQuote, ...(s.coverage || []), s.beats].filter(Boolean).join(' ')).join(' '));
+  const missing = rows.filter((line) => !coveredBy(line, quoted));
+  return { missing, total: rows.length, covered: rows.length - missing.length };
+}
 function normalizeStoryboard(json, targetText, limit, log = () => {}) {
   const haystack = squash(targetText);
   const scenes = sceneList(json, limit, log).map((s, i) => ({
@@ -90,6 +158,10 @@ function normalizeStoryboard(json, targetText, limit, log = () => {}) {
     environment: s?.environment && typeof s.environment === 'object' ? s.environment : {},
     mood: String(s?.mood || ''),
     shot: String(s?.shot || ''),
+    pov: String(s?.pov || ''),
+    focus: String(s?.focus || ''),
+    framing: String(s?.framing || ''),
+    coverage: asArray(s?.coverage).map((x) => String(x || '')).filter(Boolean),
     nudity: String(s?.nudity || ''),
     sourceQuote: String(s?.sourceQuote || ''),
   })).filter((s) => s.participants.length || s.beats);
@@ -146,6 +218,7 @@ function annotateMain(plan, storyboard, picks) {
     const scene = storyboard.scenes.find((s) => s.id === pick.sceneId);
     const emphasis = String(pick.emphasis || '');
     const focused = new Set();
+    if (scene && scene.focus) focused.add(String(scene.focus));
     for (const p of asArray(scene?.participants)) {
       if (p.focus || /主角|主体|主动方|受方|施|被/.test(String(p.role || ''))) focused.add(p.name);
     }
@@ -305,13 +378,37 @@ export async function runAgentDraw(options) {
     trace.rounds.push({ stage: 'paragraphs', out: storyboard });
     log('段落模式：正文切成 ' + storyboard.scenes.length + ' 段，每段独立出图（不做跨段归纳）');
   } else {
-    onProgress('2/6 分镜拆解');
-    const storyboardPrompt = buildStoryboardPrompt(ctx);
+    const shotLimit = drawShotLimit(cfg, ctx.targetText);
+    onProgress('2/6 分镜拆解（镜头 ≤' + shotLimit + '）');
+    const storyboardPrompt = buildStoryboardPrompt(ctx, null, shotLimit);
     const storyboardRaw = await callBrain(cfg, 1, storyboardPrompt.system, storyboardPrompt.user, SCHEMAS.storyboard, log);
-    storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText, cfg.maxSegments, log);
+    storyboard = normalizeStoryboard(storyboardRaw, ctx.targetText, shotLimit, log);
     trace.rounds.push({ stage: 'storyboard', out: storyboard });
-    log('分镜：' + storyboard.scenes.map((sc) => sc.title).join(' / ')
+    log('分镜：' + storyboard.scenes.map((sc) => (sc.focus ? sc.focus + '@' : '') + sc.title).join(' / ')
       + (storyboard.dropped ? '（丢弃 ' + storyboard.dropped + ' 个不在本段正文中的场景）' : ''));
+
+    // 漏拍检查：分镜模型最常犯的错不是画错，而是漏掉半段动作（于是几个动作挤进一张图）。
+    let cover = checkCoverage(ctx.targetText, storyboard.scenes);
+    log('镜头覆盖：' + cover.covered + '/' + cover.total + ' 句'
+      + (cover.missing.length ? '，漏拍 ' + cover.missing.length + ' 句' : ''));
+    const missingRatio = cover.total ? cover.missing.length / cover.total : 0;
+    const worthRetry = cover.missing.length >= 2 && missingRatio >= 0.35;
+    if (worthRetry && cfg.autoCoverRetry) {
+      onProgress('2/6 补拍分镜（漏 ' + cover.missing.length + ' 句）');
+      log('补拍：' + cover.missing.slice(0, 3).map((x) => clip(x, 26)).join(' / '), 'warn');
+      try {
+        const gapPrompt = buildStoryboardPrompt(ctx, cover.missing, Math.min(shotLimit + 2, Math.max(2, Number(cfg.maxSegments) || 6)));
+        const gapRaw = await callBrain(cfg, 1, gapPrompt.system, gapPrompt.user, SCHEMAS.storyboard, log);
+        const merged = normalizeStoryboard(gapRaw, ctx.targetText, Math.min(shotLimit + 2, Math.max(2, Number(cfg.maxSegments) || 6)), log);
+        if (merged.scenes.length > storyboard.scenes.length) {
+          storyboard = merged;
+          cover = checkCoverage(ctx.targetText, storyboard.scenes);
+          log('补拍后覆盖：' + cover.covered + '/' + cover.total + ' 句 / ' + storyboard.scenes.length + ' 个镜头');
+        }
+      } catch (e) {
+        log('补拍失败（忽略）：' + (e && e.message ? e.message : e), 'warn');
+      }
+    }
 
     onProgress('3/6 选帧与构图');
     const framePrompt = buildFramePrompt(cfg, ctx, storyboard);
@@ -375,6 +472,9 @@ export async function runAgentDraw(options) {
       ...segment,
       quote: String((scene && scene.sourceQuote) || ""),
       aspect: String((pick && pick.aspect) || "landscape"),
+      pov: String((scene && scene.pov) || (pick && pick.pov) || ""),
+      framing: String((scene && scene.framing) || ""),
+      focus: String((scene && scene.focus) || ""),
     };
   });
   // 段落模式下一段只能配一个 segment：模型多写的那几段直接丢，否则卡片会配错段落。
@@ -382,7 +482,7 @@ export async function runAgentDraw(options) {
     ? decorated.slice(0, storyboard.scenes.length)
     : decorated;
   const targets = cfg.drawAllSegments
-    ? aligned
+    ? pickTargets(aligned, Number(cfg.maxDrawsPerRun) || 0)
     : aligned.slice(0, Math.max(1, Number(cfg.imagesPerRun) || 1));
   const draws = [];
   const vlmRounds = cfg.vlmReview ? Math.max(0, Number(cfg.vlmRounds) || 0) : 0;

@@ -40,8 +40,17 @@ export const SCHEMAS = {
             },
             mood: { type: 'string' },
             shot: { type: 'string', description: '特写/半身/全身/过肩/俯视/仰视/主观视角' },
+            // 镜头语言三件套：视角决定"观众站在哪"，焦点决定"谁被加强"，景别决定"画多大"。
+            pov: { type: 'string', description: "first（第一人称/主观视角，能看到主角自己身体的一部分）| third（第三人称旁观）| over_shoulder（过肩视角）" },
+            focus: { type: 'string', description: '这一张图唯一的主体角色名；其他人只是陪衬，可以只露局部或不在画面内' },
+            framing: { type: 'string', description: 'close-up（特写/器官或局部）| upper body（半身）| full body（全身）| wide（广角全景）' },
+            coverage: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '这个镜头拍到的正文句子，逐字复制（每句 10-60 字，可多句）。程序用它算漏拍率',
+            },
             nudity: { type: 'string', description: 'sfw/suggestive/nsfw 三选一' },
-            sourceQuote: { type: 'string', description: '正文中对应的 10-40 字原文' },
+            sourceQuote: { type: 'string', description: '正文中对应的 10-40 字原文（镜头起点）' },
           },
         },
       },
@@ -196,7 +205,7 @@ function clip(text, max) {
   return s.slice(0, max) + '…';
 }
 
-export function buildStoryboardPrompt(ctx) {
+export function buildStoryboardPrompt(ctx, gaps, limit) {
   const cardText = ctx.cards.map((c) => [
     '### 角色：' + c.name,
     c.description ? '描述：' + c.description : '',
@@ -207,17 +216,42 @@ export function buildStoryboardPrompt(ctx) {
   ].filter(Boolean).join('\n')).join('\n\n');
 
   const worldText = ctx.worldInfo.entries.slice(0, 24).map((e) => '- [' + e.world + '/' + e.comment + '] ' + e.content).join('\n');
+  const maxShots = Math.max(1, Number(limit) || 6);
 
-  const system = `你是分镜师。任务：把【待分镜正文】这一段拆成可以直接画出来的静态画面清单。
-绝对边界（违反任意一条即作废）：
-- 只能拆【待分镜正文】里的内容。前面的"前情摘要"只用于理解人称、关系与场景延续，禁止为前情里的情节生成任何场景。
-- 场景必须按【待分镜正文】的叙事顺序排列，第一个场景不得早于正文开头。
-- 每个场景对应正文里真实发生的一刻，动作要具体到身体部位与朝向。
-- participants 只写真正出现在画面里的人，不要写"旁白""众人"之外的抽象角色。
+  const system = `你是漫画分镜师。任务：把【待分镜正文】拆成一组**各自独立成图的镜头**（shot）。
+
+一、绝对边界（违反任意一条即作废）
+- 只能拆【待分镜正文】里的内容。前面的"前情摘要"只用于理解人称、关系与场景延续，禁止为前情里的情节生成任何镜头。
+- 镜头必须按【待分镜正文】的叙事顺序排列，第一个镜头不得早于正文开头。
+- participants 只写真正出现在画面里的人。
 - 若正文包含性行为，如实在 action/pose/focus 里描述，不做净化、不省略、不用委婉语。
-- 场景数量 1-5 个：正文长就给 3-5 个，只有一瞬间就给 1 个。
-- sourceQuote 必须是从【待分镜正文】里逐字复制的一段连续原文（10-40 字），会被程序用于校验；引用前情或自行改写会导致该场景被丢弃。
-- 只输出 JSON，字段：scenes[]，每项包含 id/title/beats/participants[]/environment/mood/shot/nudity/sourceQuote。
+- sourceQuote / coverage 必须是从【待分镜正文】里逐字复制的一段连续原文，会被程序用于校验；引用前情或自行改写会导致该镜头被丢弃。
+
+二、镜头怎么切（这是本任务的核心，做错就等于白画）
+1. **一个镜头只画一个动作焦点。** 正文里出现"A 在做 X，同时 B 在做 Y"这样的并行动作，必须拆成两个镜头，不能合成一张。
+   例："我在操 A，B 在角落自慰" → 镜头1 焦点=我+A（后入，B 只作远景剪影或干脆不入画）；镜头2 焦点=B（自慰特写，我的手入画也行）。
+2. **同一节拍允许多视角。** 先给第三人称交代身体关系（谁在上、谁被夹住、四肢怎么摆），再给第一人称特写（插入点、接触部位、被看不到的身体）。两个镜头都写，pov 不同。
+3. **只有正文明确写同一物理接触，才把多人放进同一镜头。** 例如"两人叠起来被插""三人交缠在同一处""把她夹在中间"。只是同时发生在同一空间，不算。
+4. **单镜头人数上限 2 个主要人物。** 第三个人如果要出现在画面里，只能写成背景（远景/局部/虚化），并在 beats 里说明"仅在远景"。人数越多 NAI 越容易多手多脚、肢体融合。
+5. **视角必须写清（pov 字段，三选一）**：
+   - first：第一人称/主观视角。观众就是主角，能看到自己的阴茎/手/腿插入画面，看不到自己的脸。
+   - third：第三人称旁观。能看到所有人的身体和脸，侧面或正面。
+   - over_shoulder：过肩视角。以某人肩背为前景框住对面的人。
+6. **景别必须写清（framing 字段，四选一）**：close-up（器官/局部特写）、upper body（半身）、full body（全身）、wide（广角全景）。特写镜头不要塞进全身信息。
+7. focus 只写一个角色名：这张图观众第一眼应该看谁。
+
+三、镜头数量
+- 按**动作数**决定，不按段落数决定：正文里有几个彼此不同的动作焦点，就给几个镜头。
+- 上限 ${maxShots} 个。宁可多一张，也不要让两个动作挤进一张图。
+- 只有完全重复、无新增信息的节拍才合并。
+
+四、coverage（漏拍检查，必填）
+- 每个镜头用 coverage 数组列出它真正拍到的正文句子（逐字复制，每句 10-60 字）。
+- 正文里每一句"有画面"的描写都必须被某个镜头的 coverage 覆盖；纯心理、比喻、评论句不必覆盖。
+- 程序会做逐字比对，算漏拍率并打印出来；漏掉的句子会被回喂给下一轮。
+
+五、输出
+- 只输出 JSON，字段：scenes[]，每项包含 id/title/beats/participants[]/environment/mood/shot/pov/focus/framing/coverage/nudity/sourceQuote。
 - 顶层必须是一个对象，且唯一内容键是 scenes 数组：{"scenes":[{...},{...}]}。禁止把 scene/location/characters/acts 之类字段摊平到顶层（程序会当成只有一幕，多幕信息全部丢失）。`;
 
   const history = ctx.messages.slice(0, -1);
@@ -226,6 +260,7 @@ export function buildStoryboardPrompt(ctx) {
     cardText ? '## 角色设定\n' + cardText : '',
     ctx.persona ? '## 用户人设\n' + ctx.persona : '',
     worldText ? '## 世界书片段\n' + worldText : '',
+    gaps && gaps.length ? '## 上一轮漏拍的正文句子（这次必须给它们安排镜头）\n' + gaps.map((g) => '- ' + g).join('\n') : '',
     '## 待分镜正文（唯一分镜对象）',
     ctx.targetText,
   ].filter(Boolean).join('\n\n');
@@ -256,6 +291,7 @@ export function buildAssetsPrompt(ctx, storyboard, picks) {
 - 若设定缺失，按种族/职业/性格/世界观做一个最合理的补全，并把 inferred 设为 true。
 - nameTag 用英文或罗马字，格式 'Name (Series)'；原创角色写 'Name (original)'。
 - outfit 必须写"当前场景实际穿着的状态"，包括已脱下的部分（例如 shirt lift, partially undressed, nude）。
+- **同场同时出镜的角色必须互相可区分**：正文没写清时，主动给每人不同的发型/发长/发色/瞳色/身高/体态/配饰（至少两项不同），否则画出来是同一个人的复制体。
 - 只输出 JSON：characters[]。`;
   const memory = memoryLines(ctx);
   const user = [
@@ -299,6 +335,13 @@ export function buildTagPrompt(cfg, ctx, storyboard, picks, assets, feedback) {
 - 一张图只画一个时间点；不要把连续动作塞进同一张图。
 - segments 数量必须与"选帧"里的 picks 数量完全相同，顺序一一对应，每段画且只画该 pick 对应的那一幕。
 - segments 按时间先后排列；后续段落必须延续前面已经发生的衣物剥离、体液、凌乱、红肿等状态（除非正文明确写恢复原样），不要把后段的服装写回开场状态。
+- 每段必须遵守分镜给的 pov / framing / focus：
+  · pov=first → scene 里加 pov, first-person view，并从画面里**去掉主角自己的脸**（只允许手/腿/阴茎/腹部入画）；
+  · pov=over_shoulder → 加 over the shoulder, pov ；pov=third → 加 third-person view，不加 pov；
+  · framing=close-up → 加 close-up；upper body → upper body；full body → full body；wide → wide shot；
+  · focus 指定的角色放第一位（characters[0]），只有它会被自动加权，其余角色一律配角待遇。
+- 一张图里**最多两个主要人物**。分镜里标为远景/背景的人，在 caption 里只写 blurry background, silhouette 之类，不要给完整外观与动作——给了就等于让 NAI 在画面里加一个人。
+- 如果分镜是同一个节拍的两个视角（pov 不同、focus 相同），两段要写出**可见差异**：第三人称给身体关系与脸，第一人称给接触点特写；不要把同一段 caption 抄两遍换个种子。
 - 只使用【正文】与"选帧 emphasis"里的信息；若两者冲突，以【正文】为准。`;
 
   const user = [

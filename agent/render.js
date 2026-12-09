@@ -170,29 +170,86 @@ export function ensureCountTag(caption, uc) {
   return tag + ", " + text;
 }
 
+/** 分镜给的视角/景别是中文或英文，这里统一映射到 NAI 认的构图词。 */
+const POV_TAGS = {
+  first: 'pov, first-person view',
+  '第一人称': 'pov, first-person view',
+  '主观': 'pov, first-person view',
+  over_shoulder: 'over the shoulder, pov',
+  '过肩': 'over the shoulder, pov',
+  third: 'third-person view',
+  '第三人称': 'third-person view',
+};
+const FRAMING_TAGS = {
+  'close-up': 'close-up, face visible',
+  closeup: 'close-up, face visible',
+  '特写': 'close-up, face visible',
+  'upper body': 'upper body, cowboy shot, face visible',
+  '半身': 'upper body, cowboy shot, face visible',
+  'full body': 'full body, head to toe, standing, face visible',
+  '全身': 'full body, head to toe, standing, face visible',
+  wide: 'full body, head to toe, wide shot, standing, face visible',
+  '广角': 'full body, head to toe, wide shot, standing, face visible',
+  '全景': 'full body, head to toe, wide shot, standing, face visible',
+};
+// 一旦景别要求"全身"，NAI 仍可能为了画性器官把上半身裁掉，负面词再兜一层。
+const HEAD_SAFE_NEG = 'cropped head, head out of frame, out of frame, faceless, no face';
+// NAI v5 只要 caption 里出现 "pussy" / "spread pussy" 这类特写词，就会把镜头拉到胯部、
+// 连人在哪都看不清。全景镜头里把这些词去掉，只留"掀袍、湿、法器挂链"这类可读线索，
+// 特写交给 close-up 镜头去画。
+const ZOOM_TAGS = /(^|,\s*)(spread pussy|pussy|vagina|labia|clitoris|urethra|anus|asshole|anal|close-up on (the )?(pussy|penis)|cum in pussy)(?=,|$)/gi;
+function dropZoomTags(text) {
+  return String(text || '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => !/^(spread pussy|pussy|vagina|labia|clitoris|urethra|anus|asshole|anal)$/i.test(t))
+    .join(', ');
+}
+
+function needHeadSafe(seg) {
+  const framing = String(seg.framing || '').toLowerCase();
+  return /full body|全身|wide|广角|全景/.test(framing);
+}
+
+function shotTags(seg) {
+  const pov = POV_TAGS[String(seg.pov || '').toLowerCase().trim()] || POV_TAGS[String(seg.pov || '').trim()] || '';
+  const framing = FRAMING_TAGS[String(seg.framing || '').toLowerCase().trim()] || FRAMING_TAGS[String(seg.framing || '').trim()] || '';
+  return [pov, framing].filter(Boolean).join(', ');
+}
 export function toRBQSegment(cfg, seg) {
+  // NAI v5 对开头的构图词不敏感，会为了画性器官把上半身裁掉；
+  // 景别要求全身/广角时，把构图词挪到末尾（末尾权重更高）并显式要求 zoomed out。
+  const headSafe = needHeadSafe(seg);
   const scene = dedupeTags(
-    stripQualityBraces([cfg.qualityPrefix, seg.scene].filter(Boolean).join(", ")),
+    stripQualityBraces(
+      headSafe
+        ? [cfg.qualityPrefix, seg.scene, shotTags(seg) + ', zoomed out, from head to toe'].filter(Boolean).join(', ')
+        : [cfg.qualityPrefix, shotTags(seg), seg.scene].filter(Boolean).join(', '),
+    ),
     cfg.maxTagBudget,
   );
   const source = Array.isArray(seg.characters) ? seg.characters : [];
   const hasMain = source.some((c) => c && c.main === true);
-  const centers = normalizeCenters(source.map((c) => parseCenter(c && c.center)));
+  // 全景镜头关掉 use_coords：char_caption 的坐标框会把每个角色各自"框"成一张胸像，
+  // 于是四女同框时头全被裁掉。让 NAI 按整幅构图自己排。
+  const centers = headSafe ? [] : normalizeCenters(source.map((c) => parseCenter(c && c.center)));
   const characters = source.map((c, index) => {
-    const body = dedupeTags([c.base || "", c.outfit || "", c.action || ""].filter(Boolean).join(", "), cfg.maxTagBudget);
+    const rawBody = [c.base || "", c.outfit || "", c.action || ""].filter(Boolean).join(", ");
+    const body = dedupeTags(headSafe ? dropZoomTags(rawBody) : rawBody, cfg.maxTagBudget);
     const raw = dedupeTags([asciiName(c), ensureCountTag(body, c.uc)].filter(Boolean).join(", "), cfg.maxTagBudget);
     const isMain = cfg.autoWeight ? (hasMain ? c.main === true : index === 0) : false;
     const caption = cfg.autoWeight ? autoWeightCaption(raw, isMain, cfg.autoWeightMax) : raw;
     return {
       name: String(c.name || c.name_tag || 'Character'),
       _rawName: String(c.name || ''),
+      focus: Boolean(c.main),
       name_tag: String(c.name_tag || ''),
       // 保留原始分项，重画/单段重写要靠它复原人物外观，不能只有拼好的 caption。
       base: String(c.base || ''),
       outfit: String(c.outfit || ''),
       caption,
       uc: c.uc ? dedupeTags(c.uc, 40) : cfg.charUcDefault,
-      center: centers[index] || { x: 0.5, y: 0.5 },
+      center: centers.length ? centers[index] || { x: 0.5, y: 0.5 } : null,
       action: String(c.action || ''),
       main: isMain,
     };
@@ -200,7 +257,7 @@ export function toRBQSegment(cfg, seg) {
 
   return {
     scene,
-    negative: dedupeTags([seg.negative, cfg.baseNegative].filter(Boolean).join(', '), 60),
+    negative: dedupeTags([seg.negative, needHeadSafe(seg) ? HEAD_SAFE_NEG : '', cfg.baseNegative].filter(Boolean).join(', '), 60),
     characters: cfg.applyCharCaptions ? characters : [],
     label: String(seg.label || ""),
     quote: String(seg.quote || ""),
@@ -321,6 +378,9 @@ function slimSeg(seg) {
     negative: String(seg.negative || ''),
     quote: String(seg.quote || ''),
     aspect: String(seg.aspect || 'landscape'),
+    pov: String(seg.pov || ''),
+    framing: String(seg.framing || ''),
+    focus: String(seg.focus || ''),
     characters: (Array.isArray(seg.characters) ? seg.characters : []).map((c) => ({
       name: String(c.name || ''),
       name_tag: String(c.name_tag || ''),
@@ -457,15 +517,21 @@ function findTextContainer(messageId) {
  * resolves a displayable URL lazily. getCachedImageRecord() returns a Promise
  * whose record carries { id, blob, thumbnailBlob, prompt, mode, model }.
  */
+function usableUrl(value) {
+  const text = String(value == null ? '' : value).trim();
+  return text && text !== 'null' && text !== 'undefined' ? text : '';
+}
+
 async function resolveImageUrl(api, result) {
-  if (result && result.url) return result.url;
+  const direct = usableUrl(result && result.url);
+  if (direct) return direct;
   const cacheId = result && result.cacheId;
   if (!api || !cacheId || typeof api.getCachedImageRecord !== 'function') return '';
   try {
     const rec = await api.getCachedImageRecord(cacheId);
     if (!rec) return '';
-    if (rec.url) return rec.url;
-    if (rec.displayUrl) return rec.displayUrl;
+    const cached = usableUrl(rec.url) || usableUrl(rec.displayUrl);
+    if (cached) return cached;
     if (rec.blob instanceof Blob) return URL.createObjectURL(rec.blob);
   } catch (err) {
     console.warn('[tt-agent-draw] 解析缓存图片失败', err);
